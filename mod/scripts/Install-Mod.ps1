@@ -208,7 +208,6 @@ $preservedMode = $null
 $preservedPeriod100ns = $null
 $preservedAllowResampling = $null
 $preservedOutput = $null
-$preservedDlna = @{}
 foreach ($existingIni in @(
     (Join-Path $install 'am-exclusive.ini')
 )) {
@@ -229,9 +228,6 @@ foreach ($existingIni in @(
         }
         if ($line -match '^\s*output\s*=\s*(wasapi|dlna)\s*$') {
             $preservedOutput = $Matches[1].ToLowerInvariant()
-        }
-        if ($line -match '^\s*(device_udn|device_name|location|buffer_ms|format_pref|max_bits|manual_urls)\s*=\s*(.*?)\s*$') {
-            $preservedDlna[$Matches[1]] = $Matches[2]
         }
     }
     if ($preservedMode -and $preservedPeriod100ns -and
@@ -337,27 +333,13 @@ if ($null -ne $preservedAllowResampling) {
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
 }
-if ($preservedOutput -or $preservedDlna.Count -gt 0) {
+if ($preservedOutput) {
     $iniPath = Join-Path $install 'am-exclusive.ini'
     $iniText = [IO.File]::ReadAllText($iniPath)
-    if ($preservedOutput) {
-        $iniText = [Text.RegularExpressions.Regex]::Replace(
-            $iniText, '(?m)^\s*output\s*=.*$', "output=$preservedOutput")
-    }
-    foreach ($key in $preservedDlna.Keys) {
-        $value = $preservedDlna[$key]
-        if ($key -eq 'buffer_ms') {
-            [int]$buffer = 1500
-            if ([int]::TryParse($value, [ref]$buffer)) {
-                $buffer = [Math]::Min([Math]::Max($buffer, 300), 3000)
-                $value = "$buffer"
-            } else {
-                $value = '1500'
-            }
-        }
-        $iniText = [Text.RegularExpressions.Regex]::Replace(
-            $iniText, "(?m)^\s*$key\s*=.*$", "$key=$value")
-    }
+    # The restored ini already contains each device's own buffer and name.
+    # Replacing bare keys globally would mix [dlna], [r_device] and [roon].
+    $iniText = [Text.RegularExpressions.Regex]::Replace(
+        $iniText, '(?m)^\s*output\s*=.*$', "output=$preservedOutput")
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
 }

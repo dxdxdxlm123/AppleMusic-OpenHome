@@ -260,6 +260,24 @@ bool DlnaStreamSession::Append(const BYTE* data, std::size_t bytes,
             // the timed wait is only a fallback for abort and missed wakeups.
             const std::size_t freeBytes = capacityBytes_ - size_;
             if (freeBytes == 0) {
+                // A queued successor or a short probe still needs byte zero.
+                // A disconnected playback GET instead gets the retained ring
+                // and a reconnect window, never 64 MiB of accumulating delay.
+                if (readers_.empty() && lastReaderDetachedTick_ &&
+                    sentThrough_.load(std::memory_order_acquire) >= 512u * 1024u) {
+                    if (GetTickCount64() - lastReaderDetachedTick_ >= kReaderProbeGraceMs) {
+                        LogDlnaLine(L"playback reader disconnected, reconnect grace expired token=" + token_);
+                        return false;
+                    }
+                    spaceReady_.wait_for(lock, std::chrono::milliseconds(20));
+                    continue;
+                }
+                // A Range reader can consume the entire ring within its probe
+                // grace. Recheck after the grace even if no new Read can finish.
+                if (!readers_.empty()) {
+                    ReclaimLocked();
+                    if (size_ < capacityBytes_) continue;
+                }
                 // When no reader has connected yet (e.g. track queued in OpenHome before previous track finishes),
                 // dynamically expand the ring up to 64MB so the producer never wedges on prebuffered audio.
                 if (readers_.empty() && capacityBytes_ < 64u * 1024u * 1024u) {
@@ -464,7 +482,10 @@ void DlnaStreamSession::Reader::Detach() noexcept {
     if (!session_) return;
     {
         std::lock_guard lock(session_->mutex_);
-        if (readerId_ != 0) session_->readers_.erase(readerId_);
+        if (readerId_ != 0 && session_->readers_.erase(readerId_) && session_->readers_.empty()) {
+            session_->lastReaderDetachedTick_ = GetTickCount64();
+            session_->spaceReady_.notify_all();
+        }
         session_->ReclaimLocked();
     }
     session_ = nullptr;
@@ -895,6 +916,15 @@ void DlnaStreamServer::RemoveAlias(const std::wstring& alias) {
     if (!state) return;
     std::lock_guard lock(state->sessionsMutex);
     state->aliases.erase(alias);
+}
+
+std::uint64_t DlnaStreamServer::BytesServed() const noexcept {
+    const auto state = state_.load(std::memory_order_acquire);
+    if (!state) return 0;
+    std::lock_guard lock(state->sessionsMutex);
+    std::uint64_t total = 0;
+    for (const auto& entry : state->sessions) total += entry.second->BytesServed();
+    return total;
 }
 
 std::shared_ptr<DlnaStreamSession> DlnaStreamServer::FindSession(
@@ -1373,20 +1403,28 @@ void DlnaStreamServer::State::ClientThread(SOCKET client) noexcept {
             return;
         }
         std::uint64_t position = startAbs;
+        const bool androidPull = startAbs <= prefixBytes && endAbs == totalBytes - 1 &&
+            request.find("User-Agent: stagefright/") != std::string::npos && session->BeginAndroidPull();
         std::uint64_t remaining = length;
         std::uint64_t bytesSent = 0;
         std::uint64_t chunksSent = 0;
         const std::uint64_t streamStartTick = GetTickCount64();
-        // Pace to exactly 1.0x real time, with a 1-second burst allowance.
-        // Manual track changes feed the renderer at exactly this rate (Apple
-        // decodes in real time), and auto-advance must be byte-for-byte
-        // identical: any sustained oversupply lets the renderer download the
-        // whole entity ahead of playback and stall instead of playing. The
-        // burst absorbs network jitter without changing the long-term rate.
-        const std::uint64_t pacedBytesPerSecond =
+        // Keep one continuous byte cursor. Android can fill its initial media
+        // buffer from real PCM, including an already queued successor. Neither
+        // probes nor later resume requests receive another startup allowance.
+        const std::uint64_t pacedBytesPerSecond = androidPull && session->AndroidByteRate() ?
+            session->AndroidByteRate() :
             static_cast<std::uint64_t>(session->Format().sampleRate) *
             session->Format().channels * (session->Format().containerBits / 8u);
         std::uint64_t firstChunkAt = 0;
+        // Keep the initial burst, then send small, regular portions. A full
+        // 64 KiB followed by sleep used to leave 372 ms gaps at 44.1/16.
+        const auto sendQuantum = std::clamp<std::uint64_t>(
+            pacedBytesPerSecond / 25u, 4096u, kSendChunkBytes);
+        const auto initialBytes = androidPull
+            ? pacedBytesPerSecond * session->AndroidStartupWindowMs() / 1000u
+            : pacedBytesPerSecond;
+        bool startupLogged = false;
         std::uint64_t prefixSent = 0;
         if (position < prefixBytes) {
             const auto& wavHeader = session->WavPrefix();
@@ -1409,9 +1447,10 @@ void DlnaStreamServer::State::ClientThread(SOCKET client) noexcept {
             if (remaining == 0) break;
             std::size_t written = 0;
             bool eos = false;
-            const auto want = static_cast<std::size_t>(
-                std::min<std::uint64_t>(body.size(), remaining));
-            if (!reader->Read(body.data(), want, written, eos, 500)) {
+            const auto limit = bytesSent - prefixSent < initialBytes
+                ? body.size() : sendQuantum;
+            const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(limit, remaining));
+            if (!reader->Read(body.data(), want, written, eos, 500) || (!written && eos)) {
                 if (session->Aborted()) break;
                 if (eos) {
                     // End of track before the declared length. The renderer has
@@ -1436,16 +1475,32 @@ void DlnaStreamServer::State::ClientThread(SOCKET client) noexcept {
                 }
                 if (firstChunkAt == 0) firstChunkAt = GetTickCount64();
                 position += written;
+                session->NotePayloadSent(position - prefixBytes - written, position - prefixBytes);
                 remaining -= written;
                 bytesSent += written;
                 ++chunksSent;
-                // Real-time pacing with lookahead hydration: allow initial 1.0 second
-                // of payload at wire speed to fill renderer DAC jitter buffers, then
-                // strictly lock pacing to 1.0x real time playback rate.
                 const auto elapsedMs = GetTickCount64() - streamStartTick;
-                const auto allowedBytes =
-                    elapsedMs * pacedBytesPerSecond / 1000u + pacedBytesPerSecond;
+                auto allowedBytes =
+                    elapsedMs * pacedBytesPerSecond / 1000u + initialBytes;
                 const auto payloadSent = bytesSent - prefixSent;
+                if (androidPull && (session->AndroidReadyTick() || elapsedMs < 2500)) {
+                    session->NoteAndroidProgress(payloadSent, pacedBytesPerSecond);
+                }
+                if (androidPull && session->AndroidReadyTick()) {
+                    // The pump's normal catch-up loop refills any allowance
+                    // left here. Retire startup credit gradually, then keep
+                    // a fixed lead from the first five seconds delivered.
+                    const auto now = GetTickCount64();
+                    const auto anchor = session->AndroidReadyTick();
+                    const auto sinceReady = now > anchor ? now - anchor : 0;
+                    const auto creditMs = std::min<std::uint64_t>(session->AndroidStartupWindowMs(),
+                        5200ull - std::min<std::uint64_t>(sinceReady / 5, 2900));
+                    allowedBytes = (sinceReady + creditMs) * pacedBytesPerSecond / 1000;
+                }
+                if (androidPull && !startupLogged && payloadSent >= pacedBytesPerSecond * 5u) {
+                    startupLogged = true;
+                    LogDlnaLine(L"android first5sSentMs=" + std::to_wstring(elapsedMs) + L" token=" + token);
+                }
                 if (payloadSent > allowedBytes) {
                     const auto behindMs =
                         (payloadSent - allowedBytes) * 1000u / pacedBytesPerSecond;
@@ -1453,7 +1508,8 @@ void DlnaStreamServer::State::ClientThread(SOCKET client) noexcept {
                 }
             }
         }
-        if (remaining == 0 && endAbs == totalBytes - 1 && !session->Aborted()) {
+        if (remaining == 0 && endAbs == totalBytes - 1 && !session->Aborted() &&
+            session->SentThrough(totalBytes - prefixBytes)) {
             // The renderer now holds the complete declared track. This is the
             // signal the sink's auto-advance waits for before rolling over to
             // the next track's session.

@@ -1,3 +1,35 @@
+# DLNA and OpenHome regression tests
+
+Build both test programs in Release mode. Run the graph test with a private
+PUBLIC directory so the synthetic disconnect stays out of the live log.
+The Python tests create their own temporary directories and use loopback.
+The Android simulation needs Python 3, NumPy, SoundFile and ffprobe on PATH.
+
+```powershell
+cmake --build build --config Release --target am_exclusive_graph_selftest am_exclusive_dlna_selftest
+$savedPublic = $env:PUBLIC
+try {
+    $env:PUBLIC = (New-Item -ItemType Directory -Force build/graph-test-public).FullName
+    & build/Release/am_exclusive_graph_selftest.exe
+} finally {
+    $env:PUBLIC = $savedPublic
+}
+python tests/dlna_buffer_test.py build/Release/am_exclusive_dlna_selftest.exe
+python tests/dlna_android_test.py build/Release/am_exclusive_dlna_selftest.exe
+```
+
+The Android simulation holds the Play reply until it reads five seconds of
+audio from a second GET. It checks decoded samples through the last frame,
+manual skips, automatic transitions, format changes, and an overdeclared file
+whose renderer reports three seconds of audio still to play. The source models
+the software scheduler's requested tick period. Its timing measures the local
+test receiver and does not predict a particular phone's time to audible output.
+
+On a real phone compare the DLNA log fields `playReplyMs`, `first5sSentMs` and
+`controlAndGetMs`. Check the main log for dropped frames and underruns. A
+successful HTTP send alone cannot certify that a hardware renderer played
+the last sample. Listen across boundaries with audio right up to both edges.
+
 # WASAPI drain hardware regression probe
 
 Build explicitly (the target is excluded from normal builds):

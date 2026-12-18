@@ -5,7 +5,9 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -151,6 +153,51 @@ struct RaatTarget final {
     std::uint16_t controlPort{};
 };
 
+// The software terminal consumes one 10 ms quantum per tick. While Android
+// is preparing a real file GET, the producer can request a short read-ahead.
+// The lease expires even if the encoder, network or control request stalls.
+struct DlnaStartupClock final {
+    static constexpr std::uint32_t kPeriodMs = 2;
+    static constexpr std::uint32_t kRecoveryPeriodMs = 12;
+    static constexpr std::uint32_t kWindowMs = 5500;
+    static constexpr std::uint32_t kSeekWindowMs = 750;
+    std::atomic<std::uint64_t> until{};
+    std::atomic<std::uint64_t> recoverUntil{};
+    std::atomic<bool> queueHigh{};
+    bool Recovering() const noexcept {
+        const auto deadline = recoverUntil.load(std::memory_order_acquire);
+        return deadline && GetTickCount64() < deadline;
+    }
+    void Recover(bool enable) noexcept {
+        recoverUntil.store(enable ? GetTickCount64() + 60 : 0, std::memory_order_release);
+    }
+    bool Active() const noexcept {
+        const auto deadline = until.load(std::memory_order_acquire);
+        return deadline && GetTickCount64() < deadline;
+    }
+    void Request(bool enable) noexcept {
+        until.store(enable ? GetTickCount64() + 50 : 0, std::memory_order_release);
+    }
+};
+
+constexpr std::uint32_t DlnaRemainingDurationMs(std::uint32_t durationMs,
+                                                std::uint32_t positionMs) noexcept {
+    return positionMs < durationMs ? durationMs - positionMs : 0u;
+}
+
+constexpr std::uint64_t DlnaRemainingFrames(std::uint32_t durationMs,
+                                            std::uint32_t positionMs,
+                                            std::uint32_t sampleRate) noexcept {
+    const auto durationFrames = static_cast<std::uint64_t>(durationMs) * sampleRate / 1000u;
+    const auto positionFrames = static_cast<std::uint64_t>(std::min(positionMs, durationMs)) *
+        sampleRate / 1000u;
+    return durationFrames - positionFrames;
+}
+
+constexpr std::uint32_t DlnaStartupWindowMs(bool seekRestart) noexcept {
+    return seekRestart ? DlnaStartupClock::kSeekWindowMs : DlnaStartupClock::kWindowMs;
+}
+
 // Sink-facing open parameters. WasapiExclusiveSink maps these onto its
 // existing WasapiSinkConfig without changing any of its behavior.
 struct AudioSinkOpenParams final {
@@ -175,6 +222,11 @@ struct AudioSinkOpenParams final {
     // it from the ini / SMTC the way production does".
     std::uint32_t streamSeconds{};
     DlnaStreamShape streamShape{DlnaStreamShape::WavFile};
+    DlnaStartupClock* dlnaStartupClock{}; // coordinator-owned, producer only
+    std::uint32_t openHomeAfterId{}; // exact natural successor on the same renderer
+    std::uint32_t initialPositionMs{}; // absolute Apple position for a seek restart
+    std::uint64_t seekCommitTick{};
+    bool seekRestart{};
     DlnaTarget dlna{};
     RaatTarget raat{};
 };
@@ -208,6 +260,12 @@ struct OutputProfile final {
                streamBufferMs == other.streamBufferMs;
     }
 };
+
+// The shortest DLNA preset can start pulling as soon as a small burst is
+// available. Longer presets retain the cold-start reserve for strict devices.
+inline constexpr std::uint32_t DlnaStartupMs(std::uint32_t bufferMs) noexcept {
+    return bufferMs <= 1000u ? 100u : bufferMs;
+}
 
 // Generic sink diagnostics. The first block intentionally preserves the names
 // used by the existing WASAPI diagnostics so hook logging keeps its shape.
@@ -262,9 +320,8 @@ public:
     virtual const PcmFormat& Format() const noexcept = 0;
     virtual std::uint32_t BufferFrames() const noexcept = 0;
 
-    // Frames already captured but not yet played by the endpoint. Only the
-    // remote sink has a meaningful cross-process value; in-process sinks keep
-    // their accounting in the coordinator queue.
+    // Source frames queued downstream of the coordinator, including unsent
+    // file-shaped DLNA audio. Device-internal buffering is not observable here.
     virtual std::size_t BufferedFrames() const noexcept { return 0; }
 
     virtual bool WaitingForSource() const noexcept = 0;

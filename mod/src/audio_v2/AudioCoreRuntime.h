@@ -315,7 +315,9 @@ private:
         std::unique_lock<std::mutex> lock_;
     };
     void TryBindGraphLocked() noexcept;
+    void TryBindLateDecoderLocked() noexcept;
     void TryActivateLocked() noexcept;
+    bool RetryActivationLocked(HRESULT error) noexcept;
     void TryResumePausedSinkLocked(bool requireFreshProducer = false) noexcept;
     void ExtendSeekQuietPeriodLocked() noexcept;
     bool DirectSelectionPending() const noexcept;
@@ -361,6 +363,10 @@ private:
     // the hooks call from Apple Music threads before taking the lock.
     std::atomic<std::uint64_t> lastTrackItem_{0};
     bool trackChangePending_{};
+    // A natural EOF may precede construction of the next graph. Carry the
+    // playlist position through that gap, never through seek/selection/Off.
+    std::uint32_t completedPlaylistId_{};
+    std::uint64_t completedPlaylistExpiry_{};
     std::uint64_t nativePumpLowWaterFrames_{};
     std::uint64_t nativePumpHighWaterFrames_{};
     HANDLE wakeEvent_{};
@@ -405,6 +411,7 @@ private:
     std::uint32_t graphSourceBits_{};
     std::uint64_t graphObservationId_{};
     bool graphStarted_{};
+    bool waitingForDlnaDecoder_{};
     bool graphPaused_{};
     bool graphControlPending_{};
     bool userPauseIntent_{};
@@ -417,6 +424,8 @@ private:
     bool observedPlaybackPlaying_{};
     std::uint64_t observedPlaybackItem_{}, pausedPlaybackItem_{}, pausedPlaybackGeneration_{};
     bool seekFence_{};
+    std::uint64_t seekCommitTick_{};
+    std::uint32_t seekRestartPositionMs_{};
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};
     bool nativeInitialized_{};
@@ -430,6 +439,7 @@ private:
         void* converter{};
         std::uint64_t observationId{};
         std::uint64_t registrationId{};
+        std::uint32_t openHomeAfterId{};
     } pendingGraphBind_{};
     // Streaming native Stop is not decoder EOF. Hold the current generation
     // across AudioUnit Stop/Uninitialize while HookDll synchronously flushes
@@ -482,9 +492,12 @@ private:
     // A decoder cookie may arrive before its float32 P0 converter is
     // registered (or on a different converter handle).  Keep the latest
     // validated precision so a later registration can inherit it.
-    std::atomic<std::uint32_t> pendingCompressedRate_{};
-    std::atomic<std::uint32_t> pendingCompressedChannels_{};
-    std::atomic<std::uint32_t> pendingCompressedBits_{};
+    // One cookie observation, read and written under controlMutex_. Only its
+    // exact handle may initiate a late bind on an already started graph.
+    void* pendingCompressedConverter_{};
+    std::uint32_t pendingCompressedRate_{};
+    std::uint32_t pendingCompressedChannels_{};
+    std::uint32_t pendingCompressedBits_{};
 
     std::atomic<std::uint64_t> rawFillCalls_{};
     std::atomic<std::uint64_t> fillSuccessWithData_{};

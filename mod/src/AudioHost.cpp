@@ -256,6 +256,9 @@ HRESULT OpenTarget(HostState& state, const HostMessage& request) noexcept {
     params.alignmentRetries = request.alignmentRetries ? request.alignmentRetries : 2;
     params.streamBufferMs = request.streamBufferMs;
     params.streamSeconds = request.streamSeconds;
+    params.initialPositionMs = request.initialPositionMs;
+    params.seekCommitTick = request.seekCommitTick;
+    params.seekRestart = request.seekCommitTick != 0;
     params.sourceReadyEvent = state.dataEvent;
     params.endpointId = request.endpointId;
     params.asioDriverClsid = request.asioClsid;

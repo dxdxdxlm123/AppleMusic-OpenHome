@@ -1,4 +1,5 @@
 #include "NativeRenderGateProxy.h"
+#include "AudioSink.h"
 #include "LocalPlaybackTuning.h"
 
 #include <algorithm>
@@ -964,7 +965,10 @@ DWORD WINAPI NativeAudioClientProxy::PumpThreadThunk(void* context) noexcept {
         const auto requestedMs = self->callbacks_.pumpPeriodMs
             ? self->callbacks_.pumpPeriodMs(self->callbacks_.context)
             : 10u;
-        const auto periodMs = std::clamp<std::uint32_t>(requestedMs, 8u, 12u);
+        // Only the bounded DLNA startup request can go below the normal
+        // drift controller's range. Tick still consumes at most one quantum.
+        const auto periodMs = requestedMs == DlnaStartupClock::kPeriodMs ? requestedMs :
+            std::clamp<std::uint32_t>(requestedMs, 8u, 12u);
         LARGE_INTEGER dueTime{};
         dueTime.QuadPart = -static_cast<LONGLONG>(periodMs) * 10'000;
         if (!SetWaitableTimer(timer, &dueTime, 0, nullptr, nullptr, FALSE)) break;

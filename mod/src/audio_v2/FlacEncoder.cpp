@@ -183,11 +183,20 @@ void FixedResidual(const std::int32_t* samples, std::uint32_t frames,
     }
 }
 
+// FLAC extends UTF-8 to seven bytes for 36-bit sample addresses.
+unsigned NumberBytes(std::uint64_t value) noexcept {
+    if (value < 128) return 1;
+    unsigned bytes = 2;
+    while (bytes < 7 && value >= (1ull << (5 * bytes + 1))) ++bytes;
+    return bytes;
+}
+
 } // namespace
 
 void FlacEncoder::Reset(std::uint32_t sampleRate, std::uint32_t channels,
                         std::uint32_t bitsPerSample, bool verbatim,
-                        std::uint64_t totalSamples) noexcept {
+                        std::uint64_t totalSamples, std::uint64_t firstSample) noexcept {
+    firstSample_ = firstSample;
     verbatim_ = verbatim;
     totalSamples_ = totalSamples;
     sampleRate_ = sampleRate;
@@ -212,26 +221,24 @@ void FlacEncoder::Reset(std::uint32_t sampleRate, std::uint32_t channels,
 
 std::uint64_t FlacEncoder::VerbatimSize(std::uint32_t sampleRate, std::uint32_t channels,
                                         std::uint32_t bitsPerSample,
-                                        std::uint64_t totalSamples) noexcept {
-    (void)sampleRate;
+                                        std::uint64_t totalSamples, std::uint64_t firstSample) noexcept {
+    std::uint32_t rateExtra{};
+    unsigned rateExtraBits{};
+    SampleRateCode(sampleRate, rateExtra, rateExtraBits);
     if (totalSamples == 0) return 0;
     const std::uint32_t channelCount =
         std::min<std::uint32_t>(std::max<std::uint32_t>(channels, 1u), 8u);
     const std::uint32_t bits =
         std::min<std::uint32_t>(std::max<std::uint32_t>(bitsPerSample, 8u), 24u);
     const std::uint64_t frameCount = (totalSamples + kBlockSize - 1) / kBlockSize;
-    // Verbatim subframe: 8-bit header plus every sample at full width.
-    const std::uint64_t bodyPerFrame =
-        static_cast<std::uint64_t>(channelCount) * (1ull + kBlockSize * (bits / 8u));
-    std::uint64_t total = 42; // "fLaC" + STREAMINFO block
+    // Verbatim subframes have one header per channel per block. The final
+    // short block carries its actual length as a 16-bit header extension.
+    std::uint64_t total = 42 + totalSamples * channelCount * (bits / 8u) +
+        frameCount * (channelCount + rateExtraBits / 8u) + (totalSamples % kBlockSize ? 2 : 0);
     for (std::uint64_t frame = 0; frame < frameCount; ++frame) {
         // 4 fixed bytes + UTF-8 frame number + CRC-8, then the body and CRC-16.
-        std::uint64_t headerBytes = 4;
-        if (frame < 0x80ull) headerBytes += 1;
-        else if (frame < 0x800ull) headerBytes += 2;
-        else if (frame < 0x10000ull) headerBytes += 3;
-        else headerBytes += 4;
-        total += headerBytes + 1 + bodyPerFrame + 2;
+        const auto number = firstSample ? firstSample + frame * kBlockSize : frame;
+        total += 4 + NumberBytes(number) + 1 + 2;
     }
     return total;
 }
@@ -279,7 +286,7 @@ void FlacEncoder::EmitStreamHeader() noexcept {
 
 void FlacEncoder::WriteFrameHeader(std::vector<std::uint8_t>& frame) noexcept {
     frame.push_back(0xFF);
-    frame.push_back(0xF8); // 14-bit sync tail, reserved 0, fixed block size
+    frame.push_back(firstSample_ ? 0xF9 : 0xF8);
 
     std::uint32_t rateExtra = 0;
     unsigned rateExtraBits = 0;
@@ -294,26 +301,19 @@ void FlacEncoder::WriteFrameHeader(std::vector<std::uint8_t>& frame) noexcept {
     frame.push_back(static_cast<std::uint8_t>((blockCode << 4) | rateCode));
     frame.push_back(static_cast<std::uint8_t>((channelCode << 4) | (sizeCode << 1)));
 
-    // UTF-8 coded frame number (fixed-blocksize streams use the frame index).
-    // Order matters: FLAC puts the coded number and the header CRC *before*
-    // the optional block-size / sample-rate extension bytes. Emitting the
-    // extensions first desynchronises every strict decoder at the first frame
-    // whose size is not implied by its 4-bit code.
-    const std::uint64_t number = frameNumber_;
-    if (number < 0x80ull) {
+    // A seek starts a new HTTP entity at the captured sample. Carry its
+    // timestamp directly so a renderer never has to seek again in the suffix.
+    const auto number = firstSample_ ? firstSample_ + framesEncoded_ : frameNumber_;
+    const auto bytes = NumberBytes(number);
+    if (bytes == 1) {
         frame.push_back(static_cast<std::uint8_t>(number));
-    } else if (number < 0x800ull) {
-        frame.push_back(static_cast<std::uint8_t>(0xC0 | (number >> 6)));
-        frame.push_back(static_cast<std::uint8_t>(0x80 | (number & 0x3F)));
-    } else if (number < 0x10000ull) {
-        frame.push_back(static_cast<std::uint8_t>(0xE0 | (number >> 12)));
-        frame.push_back(static_cast<std::uint8_t>(0x80 | ((number >> 6) & 0x3F)));
-        frame.push_back(static_cast<std::uint8_t>(0x80 | (number & 0x3F)));
     } else {
-        frame.push_back(static_cast<std::uint8_t>(0xF0 | (number >> 18)));
-        frame.push_back(static_cast<std::uint8_t>(0x80 | ((number >> 12) & 0x3F)));
-        frame.push_back(static_cast<std::uint8_t>(0x80 | ((number >> 6) & 0x3F)));
-        frame.push_back(static_cast<std::uint8_t>(0x80 | (number & 0x3F)));
+        const auto prefix = 0xffu << (8 - bytes);
+        frame.push_back(static_cast<std::uint8_t>(prefix | (number >> (6 * (bytes - 1)))));
+        for (auto tail = bytes - 1; tail; --tail) {
+            const auto part = (number >> (6 * (tail - 1))) & 0x3f;
+            frame.push_back(static_cast<std::uint8_t>(0x80 | part));
+        }
     }
 
     // Extension bytes for a short block or a non-standard sample rate.
@@ -338,15 +338,7 @@ void FlacEncoder::EncodeBlock() noexcept {
 
     std::vector<std::uint8_t> frame;
     frame.reserve(static_cast<std::size_t>(blockFrames_) * channels_ * 4u + 64u);
-    // A verbatim stream must keep a constant frame size for its declared length
-    // to hold, so the final short block is zero-padded to a full block. This has
-    // to happen *before* the header is written: the header carries the block
-    // size, and a header that announces 1000 frames while 4096 follow desyncs
-    // the decoder at the end of every track.
-    if (verbatim_ && blockFrames_ < kBlockSize) {
-        block_.resize(static_cast<std::size_t>(kBlockSize) * channels_, 0);
-        blockFrames_ = kBlockSize;
-    }
+    // WriteFrameHeader and VerbatimSize agree on the last partial block.
     WriteFrameHeader(frame);
 
     BitWriter writer(frame);

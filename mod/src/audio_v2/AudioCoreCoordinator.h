@@ -131,13 +131,15 @@ public:
         if (sink_) sink_->NotifyNextTrack();
     }
     std::size_t BufferedBlocks() const noexcept { return queue_ ? queue_->Size() : 0; }
+    bool DlnaStartupRequested() const noexcept {
+        return dlnaStartupClock_.Active() && droppedFrames_.load(std::memory_order_relaxed) == 0;
+    }
+    bool DlnaRecoveryRequested() const noexcept { return dlnaStartupClock_.Recovering(); }
     std::size_t BufferedFrames() const noexcept {
-        // In Remote mode the samples move from this queue into the shared ring,
-        // so both halves count as captured-but-not-played. Keeping the sum here
-        // is what lets the pump water marks see the real reservoir.
+        // Keep downstream queues visible after the producer drains PCM.
         const auto queued = queue_ ? queue_->QueuedFrames() : 0;
-        const auto remote = sink_ ? sink_->BufferedFrames() : 0;
-        return queued + remote;
+        const auto downstream = sink_ ? sink_->BufferedFrames() : 0;
+        return queued + downstream;
     }
     std::size_t PendingSourceFrames() const noexcept {
         // Control-plane EOS checks are in source frames and must include the
@@ -166,6 +168,7 @@ public:
     bool EndOfStreamComplete() const noexcept {
         return sink_ && sink_->EndOfStreamComplete();
     }
+    std::uint32_t CompletedOpenHomeId(const DlnaTarget& next) const noexcept;
     void CancelNaturalEndOfStreamDelayForSuccessor() noexcept {
         if (sink_) sink_->CancelNaturalEndOfStreamDelayForSuccessor();
     }
@@ -183,6 +186,7 @@ private:
     std::optional<QueuedPcmSource> source_;
     ResampledPcmSource resampledSource_;
     BitPerfectVerifier verifier_{};
+    DlnaStartupClock dlnaStartupClock_{};
     std::unique_ptr<IAudioSink> sink_;
     HANDLE sourceReadyEvent_{};
     std::uint64_t nextSequence_{};

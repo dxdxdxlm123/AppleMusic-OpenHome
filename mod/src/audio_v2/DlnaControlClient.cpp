@@ -88,7 +88,7 @@ std::wstring FromUtf8(const std::string& text) {
 
 bool HttpRequest(const std::wstring& url, const std::wstring& method,
                  const std::wstring& headers, const std::wstring& body,
-                 HttpResult& result, std::wstring& error) {
+                 HttpResult& result, std::wstring& error, bool shortRequest = false) {
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
     parts.dwSchemeLength = static_cast<DWORD>(-1);
@@ -146,6 +146,10 @@ bool HttpRequest(const std::wstring& url, const std::wstring& method,
         error = L"request creation failed";
         return false;
     }
+    // Description fetches already have a retry and UDN rediscovery in Open.
+    // Stop is best effort. Never multiply the connect timeout on these paths
+    // or shorten Play, which may wait for the renderer to buffer real audio.
+    if (shortRequest) WinHttpSetTimeouts(request, 1500, 1500, 1500, 3000);
     const auto bodyBytes = ToUtf8(body);
     const DWORD bodySize = static_cast<DWORD>(bodyBytes.size());
     if (!WinHttpSendRequest(request,
@@ -153,6 +157,11 @@ bool HttpRequest(const std::wstring& url, const std::wstring& method,
                             headers.empty() ? 0 : static_cast<DWORD>(headers.size()),
                             bodySize ? const_cast<char*>(bodyBytes.data()) : nullptr,
                             bodySize, bodySize, 0)) {
+        if (shortRequest) {
+            const auto code = GetLastError();
+            error = L"send failed error=" + std::to_wstring(code);
+            return false;
+        }
         bool retried = false;
         {
             std::lock_guard<std::mutex> lock(s_winHttpMutex);
@@ -257,7 +266,7 @@ bool DlnaControlClient::LoadDescription(DlnaTarget& target, std::wstring& error)
         return false;
     }
     HttpResult result;
-    if (!HttpRequest(target.location, L"GET", {}, {}, result, error)) return false;
+    if (!HttpRequest(target.location, L"GET", {}, {}, result, error, true)) return false;
     if (result.status != 200 && result.status != 0) {
         error = L"description HTTP status " + std::to_wstring(result.status);
         return false;
@@ -308,7 +317,9 @@ bool DlnaControlClient::PostSoap(const std::wstring& controlUrl,
     const std::wstring headers =
         L"Content-Type: text/xml; charset=\"utf-8\"\r\n" + soapAction;
     HttpResult result;
-    if (!HttpRequest(controlUrl, L"POST", headers, body, result, error)) return false;
+    if (!HttpRequest(controlUrl, L"POST", headers, body, result, error,
+                     action == L"Stop" || action == L"Time" || action == L"TransportState" ||
+                     action == L"DeleteAll" || action == L"Insert" || action == L"Id")) return false;
     if (result.status != 200 && result.status != 500) {
         error = L"SOAP HTTP status " + std::to_wstring(result.status);
         return false;
@@ -601,11 +612,28 @@ bool DlnaControlClient::OpenHomeDeleteAll(const DlnaTarget& target,
     return Call(target.openHomePlaylist, kOhPlaylist, L"DeleteAll", {}, values, error);
 }
 
+bool DlnaControlClient::OpenHomePlaylistId(const DlnaTarget& target, std::uint32_t& id,
+                                           std::wstring& error) noexcept {
+    std::vector<upnp::SoapValue> values;
+    std::wstring text;
+    if (!Call(target.openHomePlaylist, kOhPlaylist, L"Id", {}, values, error) ||
+        !FindValue(values, L"Value", text) || text.empty() || text.size() > 10 ||
+        text.find_first_not_of(L"0123456789") != std::wstring::npos) return false;
+    const auto number = _wcstoui64(text.c_str(), nullptr, 10);
+    if (number > UINT32_MAX) return false;
+    id = static_cast<std::uint32_t>(number);
+    return true;
+}
+
 bool DlnaControlClient::OpenHomeDelete(const DlnaTarget& target, std::uint32_t id,
                                        std::wstring& error) noexcept {
     std::vector<upnp::SoapValue> values;
-    const std::wstring body = L"<Id>" + std::to_wstring(id) + L"</Id>";
-    return Call(target.openHomePlaylist, kOhPlaylist, L"Delete", body, values, error);
+    const auto value = std::to_wstring(id);
+    if (Call(target.openHomePlaylist, kOhPlaylist, L"DeleteId",
+             L"<Value>" + value + L"</Value>", values, error)) return true;
+    if (error.find(L"401") == std::wstring::npos) return false;
+    error.clear();
+    return Call(target.openHomePlaylist, kOhPlaylist, L"Delete", L"<Id>" + value + L"</Id>", values, error);
 }
 
 bool DlnaControlClient::OpenHomeInsert(const DlnaTarget& target, std::uint32_t afterId,
@@ -681,9 +709,15 @@ bool DlnaControlClient::OpenHomeTime(const DlnaTarget& target,
     std::vector<upnp::SoapValue> values;
     if (!Call(target.openHomeTime, kOhTime, L"Time", {}, values, error)) return false;
     std::wstring text;
-    if (FindValue(values, L"RelTime", text)) (void)ParseTime(text, positionSeconds);
-    if (FindValue(values, L"Duration", text)) (void)ParseTime(text, durationSeconds);
-    return true;
+    const auto seconds = [](const std::wstring& value, std::uint32_t& out) {
+        if (value.empty() || value.size() > 9 || value.find_first_not_of(L"0123456789") != std::wstring::npos)
+            return ParseTime(value, out);
+        out = static_cast<std::uint32_t>(_wtoi(value.c_str()));
+        return true;
+    };
+    if (FindValue(values, L"Duration", text)) (void)seconds(text, durationSeconds);
+    return (FindValue(values, L"Seconds", text) || FindValue(values, L"RelTime", text)) &&
+           seconds(text, positionSeconds);
 }
 
 bool DlnaControlClient::OpenHomeSetVolume(const DlnaTarget& target, std::uint32_t volume,

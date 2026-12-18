@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <filesystem>
 #include <string>
 #include <thread>
 
@@ -33,14 +34,18 @@ namespace {
 // left-justified into int32).
 class SineSource final : public IIntegerPcmSource {
 public:
-    SineSource(std::uint32_t rate, std::uint32_t seconds, std::uint32_t bits)
+    SineSource(std::uint32_t rate, std::uint32_t seconds, std::uint32_t bits,
+               std::uint32_t startMs = 0)
         : rate_(rate), total_(static_cast<std::uint64_t>(rate) * seconds),
-          shift_(32u - bits) {}
+          shift_(32u - bits), produced_(static_cast<std::uint64_t>(startMs) * rate / 1000) {}
 
     HRESULT Prepare(std::uint32_t capacityFrames) noexcept override {
         (void)capacityFrames;
         return produced_ >= total_ ? S_FALSE : S_OK;
     }
+
+    DlnaStartupClock clock;
+    bool simulateCatchUp{};
 
     HRESULT Fill(std::int32_t* destination, std::uint32_t capacityFrames,
                  std::uint32_t& writtenFrames, bool& endOfStream) noexcept override {
@@ -71,10 +76,12 @@ public:
             start_ = now;
             paced_ = true;
         }
-        const auto due = start_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(static_cast<double>(produced_) /
-                                          static_cast<double>(rate_)));
-        if (due > now) std::this_thread::sleep_until(due);
+        const double interval = clock.Active() ? DlnaStartupClock::kPeriodMs / 10.0 :
+            clock.Recovering() ? DlnaStartupClock::kRecoveryPeriodMs / 10.0 :
+            simulateCatchUp ? 0.9 : 1.0;
+        start_ += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(n * interval / rate_));
+        if (start_ > now) std::this_thread::sleep_until(start_);
         return S_OK;
     }
 
@@ -106,7 +113,7 @@ const wchar_t* StateName(AudioSinkState state) {
 // Unlike the single-track test, this exercises the live Close+Open path that
 // keeps the HTTP server and alias alive across a format change.
 int RunPlaylistSimulation(const std::wstring& location, int seconds,
-                          std::uint32_t bufferMs) {
+                          std::uint32_t bufferMs, bool files, bool manual, bool shortFile) {
     struct Track {
         std::uint32_t rate;
         std::uint16_t bits;
@@ -117,6 +124,7 @@ int RunPlaylistSimulation(const std::wstring& location, int seconds,
         {192000u, 24u, L"192 kHz / 24 bit"},
     };
     DlnaSink sink; // ONE object, reused exactly like the runtime reuses it
+    std::uint32_t afterId = 0;
     bool allOk = true;
     for (std::size_t i = 0; i < std::size(tracks); ++i) {
         const auto& track = tracks[i];
@@ -130,9 +138,11 @@ int RunPlaylistSimulation(const std::wstring& location, int seconds,
         params.format.encoding = PcmEncoding::SignedInteger;
         params.format.interleaved = true;
         params.format.sourceValidBits = track.bits;
-        params.streamShape = DlnaStreamShape::FlacLive;
+        params.streamShape = files ? DlnaStreamShape::FlacFile : DlnaStreamShape::FlacLive;
+        params.dlnaStartupClock = &source.clock;
+        params.openHomeAfterId = afterId;
         // SMTC would report the exact track duration; use it as the boundary.
-        params.streamSeconds = static_cast<std::uint32_t>(seconds);
+        params.streamSeconds = shortFile && !i ? 600u : static_cast<std::uint32_t>(seconds);
         params.streamBufferMs = bufferMs;
         params.allowResampling = false;
         params.dlna.location = location;
@@ -155,7 +165,7 @@ int RunPlaylistSimulation(const std::wstring& location, int seconds,
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(seconds + 20);
         for (int tick = 2;; tick += 2) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(files ? 50 : 2000));
             const auto stats = sink.Stats();
             std::wprintf(L"[playlist] t=%ds state=%ls submitted=%llu "
                          L"bytesServed=%llu buffered=%llu errors=%llu\n",
@@ -165,7 +175,7 @@ int RunPlaylistSimulation(const std::wstring& location, int seconds,
                          static_cast<unsigned long long>(stats.bufferedFrames),
                          static_cast<unsigned long long>(stats.controlFailures));
             std::fflush(stdout);
-            if (sink.EndOfStreamComplete() ||
+            if ((manual && i == 0) || sink.EndOfStreamComplete() ||
                 std::chrono::steady_clock::now() > deadline) break;
         }
         const auto finalStats = sink.Stats();
@@ -180,6 +190,11 @@ int RunPlaylistSimulation(const std::wstring& location, int seconds,
                      finalStats.lastError, ok ? L"OK" : L"FAIL");
         std::fflush(stdout);
         allOk = allOk && ok;
+        if (files && !manual && !shortFile && i == 0) {
+            sink.CancelNaturalEndOfStreamDelayForSuccessor();
+            afterId = sink.CompletedOpenHomeId();
+            if (!afterId) return 1;
+        }
 
         // AM: streaming producer EOF -> runtime tears down the graph and
         // rebinds for the next format. Stop + Close on the same sink object.
@@ -197,6 +212,48 @@ int RunPlaylistSimulation(const std::wstring& location, int seconds,
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring(argv[1]) == L"unit") {
+        const auto remaining = DlnaRemainingDurationMs(240000u, 73500u);
+        if (remaining != 166500u) return 1;
+        if (DlnaRemainingDurationMs(240000u, 300000u) != 0u) return 1;
+        if (DlnaRemainingFrames(240000u, 73500u, 44100u) != 7342650u) return 1;
+        if (DlnaRemainingFrames(240000u, 300000u, 44100u) != 0u) return 1;
+        if (DlnaRemainingFrames(11000u, 4001u, 44100u) != 308656u) return 1;
+        if (DlnaStartupWindowMs(false) != 5500u) return 1;
+        if (DlnaStartupWindowMs(true) > 1000u) return 1;
+        std::wprintf(L"[unit] seek duration and startup window PASS\n");
+        return 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"watch") {
+        // Test-only watcher. The second title arrives after the old 600ms
+        // poll timeout. No real Apple session participates in this test.
+        const bool delayed = std::getenv("AME_TEST_LATE") != nullptr;
+        for (unsigned i = 0; i < 450; ++i) {
+            ammod::metadata::TrackSnapshot track{};
+            track.title = i < 124 ? L"First" : L"Second";
+            track.durationMs = 11000;
+            if (std::getenv("AME_TEST_SEEK")) {
+                // The first file is only 6.999 s long after the seek. Publish
+                // the new item when its predecessor has reached the phone.
+                const auto root = std::filesystem::path(std::getenv("PUBLIC"));
+                track.title = std::filesystem::exists(root / "second") ? L"Second" : L"First";
+            }
+            if (delayed) {
+                const auto root = std::filesystem::path(std::getenv("PUBLIC"));
+                track.title = L"Same title";
+                track.trackNumber = std::filesystem::exists(root / "third") ? 3 :
+                    std::filesystem::exists(root / "second") ? 2 : 1;
+                track.durationMs = std::getenv("AME_TEST_RECOVERY") ? 12000 : 7000;
+            }
+            const auto line = ammod::metadata::SerializeTrackLine(track);
+            std::printf("%s\n", line.c_str());
+            if (std::getenv("AME_TEST_SEEK")) std::printf("POS2\t4001\n");
+            std::printf("PULSE2\n");
+            std::fflush(stdout);
+            Sleep(100);
+        }
+        return 0;
+    }
     const std::wstring location =
         argc > 1 ? argv[1] : L"http://10.2.0.37:49812/desc.xml";
 
@@ -213,10 +270,14 @@ int wmain(int argc, wchar_t** argv) {
         ? std::max(1, _wtoi(argv[6])) : seconds;
     const std::uint32_t bufferMs = argc > 7
         ? static_cast<std::uint32_t>(std::clamp(_wtoi(argv[7]), 300, 10000)) : 1500u;
-    if (shapeText == L"playlist") {
-        return RunPlaylistSimulation(location, seconds, bufferMs);
+    if (shapeText == L"playlist" || shapeText == L"automatic" || shapeText == L"manual" ||
+        shapeText == L"shortfile") {
+        return RunPlaylistSimulation(location, seconds, bufferMs,
+                                     shapeText != L"playlist", shapeText == L"manual", shapeText == L"shortfile");
     }
-    SineSource source(rate, static_cast<std::uint32_t>(seconds), bits);
+    const bool seek = std::getenv("AME_TEST_SEEK") != nullptr;
+    SineSource source(rate, static_cast<std::uint32_t>(seconds), bits, seek ? 4001 : 0);
+    source.simulateCatchUp = argc > 8 && std::wstring(argv[8]) == L"catchup";
     DlnaSink sink;
 
     AudioSinkOpenParams params{};
@@ -228,9 +289,12 @@ int wmain(int argc, wchar_t** argv) {
     params.format.interleaved = true;
     params.format.sourceValidBits = static_cast<std::uint16_t>(bits);
     params.streamShape = DlnaStreamShapeFromText(shapeText.c_str());
+    params.seekRestart = seek;
+    params.dlnaStartupClock = &source.clock;
     // Without Apple Music there is no SMTC timeline, so the declared length has
     // to come from the test itself or the file shape would advertise a guess.
-    params.streamSeconds = static_cast<std::uint32_t>(trackSeconds);
+    params.streamSeconds = argc > 8 && std::wstring(argv[8]) == L"watcher" ?
+        0 : static_cast<std::uint32_t>(trackSeconds);
     params.streamBufferMs = bufferMs;
     params.allowResampling = false;
     params.dlna.location = location;
@@ -248,8 +312,12 @@ int wmain(int argc, wchar_t** argv) {
                  sink.Format().validBits, sink.Format().containerBits);
 
     std::fflush(stdout);
+    const auto begin = std::chrono::steady_clock::now();
     const HRESULT started = sink.Start(source);
-    std::wprintf(L"[selftest] Start -> 0x%08lX state=%ls\n", started, StateName(sink.State()));
+    const auto startMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - begin).count();
+    std::wprintf(L"[selftest] Start -> 0x%08lX state=%ls startMs=%lld\n",
+                 started, StateName(sink.State()), startMs);
     if (FAILED(started)) {
         std::wprintf(L"[selftest] FAIL: Start returned 0x%08lX\n", started);
         sink.Close();
@@ -260,13 +328,18 @@ int wmain(int argc, wchar_t** argv) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         const auto stats = sink.Stats();
         std::wprintf(L"[selftest] t=%ds state=%ls submittedFrames=%llu bytesServed=%llu "
-                     L"bufferedFrames=%llu controlFailures=%llu lastError=0x%08lX\n",
+                     L"bufferedFrames=%llu pumpFrames=%llu controlFailures=%llu lastError=0x%08lX\n",
                      (i + 1) * 2, StateName(stats.state),
                      static_cast<unsigned long long>(stats.submittedFrames),
                      static_cast<unsigned long long>(stats.bytesServed),
                      static_cast<unsigned long long>(stats.bufferedFrames),
+                     static_cast<unsigned long long>(sink.BufferedFrames()),
                      static_cast<unsigned long long>(stats.controlFailures),
                      stats.lastError);
+        if (sink.EndOfStreamComplete()) {
+            if (!sink.EndOfStreamSubmitted()) return 1; // rollover is not a graph drain
+            break;
+        }
     }
 
     const auto finalStats = sink.Stats();

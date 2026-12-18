@@ -21,6 +21,16 @@
 
 namespace ammod::audio_v2 {
 
+struct DlnaPlaybackPosition final {
+    std::uint32_t positionMs{};
+    std::uint64_t stampTick{};
+    bool valid{};
+};
+
+// Read-only snapshot from the SMTC helper. This is used by seek handoff code
+// and never runs on the Apple audio callback.
+DlnaPlaybackPosition CurrentDlnaPlaybackPosition() noexcept;
+
 // Network renderer sink. The producer thread pulls canonical integer PCM from
 // the coordinator's QueuedPcmSource/ResampledPcmSource and packs it into
 // WAV/LPCM bytes; a minimal HTTP server serves those bytes to the renderer on
@@ -46,6 +56,7 @@ public:
     AudioSinkStats Stats() const noexcept override;
     const PcmFormat& Format() const noexcept override { return format_; }
     std::uint32_t BufferFrames() const noexcept override { return chunkFrames_; }
+    std::size_t BufferedFrames() const noexcept override;
     bool WaitingForSource() const noexcept override {
         return waitingForSource_.load(std::memory_order_acquire);
     }
@@ -53,6 +64,7 @@ public:
         return endOfStreamSubmitted_.load(std::memory_order_acquire);
     }
     bool EndOfStreamComplete() const noexcept override;
+    std::uint32_t CompletedOpenHomeId() const noexcept;
     void SetResumeBlocked(bool blocked) noexcept override { (void)blocked; }
     void CancelNaturalEndOfStreamDelayForSuccessor() noexcept override {
         naturalEosDelayCancel_.store(true, std::memory_order_release);
@@ -103,6 +115,12 @@ private:
     // Runs on the producer thread; returns false on producerStop_ or when the
     // next session could not be established.
     bool AdvanceToNextTrack() noexcept;
+    void TryLateDuration() noexcept;
+    void UpdateAndroidClock() noexcept;
+    void CheckShortPredecessor() noexcept;
+    std::shared_ptr<DlnaStreamSession> shortPredecessor_;
+    std::uint32_t shortPredecessorId_{};
+    std::uint64_t nextTailCheck_{};
     // Queues the freshly created session behind the track the renderer is
     // currently playing (OpenHome Playlist.Insert with AfterId), leaving the
     // current track untouched so the renderer can gaplessly roll into the
@@ -147,6 +165,8 @@ private:
     // track. 0 means "no exact value" and falls back to streamSeconds_.
     std::uint32_t trackDurationMsExact_{0};
     std::uint32_t prevTrackDurationMs_{0};
+    std::uint32_t streamStartPositionMs_{};
+    bool seekRestart_{};
     // Auto-advance bookkeeping, producer thread only. Frames belonging to the
     // current track (exact length) and how many have been appended so far.
     // Reaching the exact count without a source EOF means Apple Music has
@@ -158,15 +178,21 @@ private:
     std::wstring lastTrackTitle_;
     // Bound once per stream, never read from a mutable now-playing cover URL.
     metadata::TrackSnapshot trackMetadata_;
+    metadata::TrackSnapshot previousMetadata_;
+    bool awaitingDuration_{};
+    std::uint64_t nextMetadataPoll_{};
+    std::atomic<bool> queuedFile_{};
+    bool recoveryStarted_{};
+    bool recoveryDone_{};
     std::wstring artworkUrl_;
     // OpenHome playlist id of the most recently inserted track; auto-advance
     // queues the next track right after it. 0 = unknown (legacy Write path).
-    std::uint32_t lastOpenHomeId_{0};
+    std::atomic<std::uint32_t> lastOpenHomeId_{0};
     std::vector<std::uint32_t> openHomeHistoryIds_;
     // Watchdog for the gentle queueing path: when nonzero, the producer
     // checks after this tick whether the renderer started pulling the queued
     // session and forces a Play if it did not.
-    std::uint64_t pendingPlayDeadlineTick_{0};
+    std::atomic<std::uint64_t> pendingPlayDeadlineTick_{0};
     // Verbatim GetProtocolInfo Sink value, kept only for diagnostics.
     std::wstring sinkProtocolInfoText_;
     // Network byte order for bare LPCM. On by default (RFC 3551/3190); the
@@ -187,6 +213,8 @@ private:
     DlnaControlClient control_{};
     DlnaStreamServer server_{};
     std::shared_ptr<DlnaStreamSession> session_{};
+    // The coordinator samples this while the producer rotates session_.
+    std::atomic<std::shared_ptr<DlnaStreamSession>> publishedSession_{};
 
     IIntegerPcmSource* source_{};
     std::thread producer_;
@@ -194,6 +222,8 @@ private:
     std::condition_variable producerExitCv_;
     bool producerExited_{false};
     std::atomic<bool> producerStop_{false};
+    std::atomic<bool> preparingPlay_{false};
+    std::atomic<std::uint64_t> incompleteTailUntil_{};
     std::atomic<bool> externalTrackBoundaryPending_{false};
     // Set by the runtime as soon as a real successor is pending. This releases
     // only the natural-end wait; unlike producerStop_, it must still submit EOS.

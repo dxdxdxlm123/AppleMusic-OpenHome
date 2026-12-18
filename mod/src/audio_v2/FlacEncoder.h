@@ -25,7 +25,7 @@ namespace ammod::audio_v2 {
 class FlacEncoder final {
 public:
     // `verbatim` disables prediction and Rice coding: every subframe stores raw
-    // samples, so every frame has an identical, computable size. That is what
+    // samples, so every frame has a computable size. That is what
     // makes a live stream expressible as a *file* with a declared
     // Content-Length - the only shape some renderers accept.
     // `totalSamples` is written into STREAMINFO. 0 means "unknown", which is
@@ -33,14 +33,13 @@ public:
     // should publish it so the renderer can show a duration.
     void Reset(std::uint32_t sampleRate, std::uint32_t channels,
                std::uint32_t bitsPerSample, bool verbatim = false,
-               std::uint64_t totalSamples = 0) noexcept;
+               std::uint64_t totalSamples = 0, std::uint64_t firstSample = 0) noexcept;
 
     // Exact byte size of a verbatim stream for `totalSamples` frames, header
-    // included. Frame sizes differ only by the UTF-8 frame-number width, which
-    // this accounts for, so the value is exact rather than an estimate.
+    // included. Accounts for frame numbers, rate extensions and the short tail.
     static std::uint64_t VerbatimSize(std::uint32_t sampleRate, std::uint32_t channels,
                                       std::uint32_t bitsPerSample,
-                                      std::uint64_t totalSamples) noexcept;
+                                      std::uint64_t totalSamples, std::uint64_t firstSample = 0) noexcept;
 
     // Appends interleaved canonical integer samples: the same left-justified
     // 32-bit (Q31) values the WAV path packs, where a 24-bit sample is written
@@ -76,6 +75,7 @@ private:
     bool verbatim_{false};
     bool started_{false};
     std::uint64_t frameNumber_{};
+    std::uint64_t firstSample_{};
     std::uint64_t framesEncoded_{};
     std::uint64_t totalSamples_{};
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AMExclusive VERSION 0.3.17 LANGUAGES CXX RC)
+project(AMExclusive VERSION 0.3.18 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "AMExclusive supports Windows x64 only")
@@ -68,7 +68,7 @@ FetchContent_MakeAvailable(minhook)
 # passes -DAPPLE_MUSIC_PACKAGE_DIR. Update this default when the verified
 # package changes; anyone building by hand can override the cache variable.
 set(APPLE_MUSIC_PACKAGE_DIR
-    "C:/Program Files/WindowsApps/AppleInc.AppleMusicWin_1.1792.39942.0_x64__nzyj5cx40ttqa"
+    "C:/Program Files/WindowsApps/AppleInc.AppleMusicWin_1.1795.14598.0_x64__nzyj5cx40ttqa"
     CACHE PATH "Supported Apple Music package used to generate WinUI projections")
 find_program(CPPWINRT_EXECUTABLE cppwinrt.exe)
 if(NOT CPPWINRT_EXECUTABLE)
@@ -96,11 +96,7 @@ add_custom_command(
 add_custom_target(generate_winui_projection
   DEPENDS "${WINRT_GENERATED_DIR}/winrt/Microsoft.UI.Xaml.h")
 
-add_library(am_exclusive_hook SHARED
-  src/HookDll.cpp
-  src/IpcTransport.cpp
-  src/LocalOutputDevices.cpp
-  src/LosslessQualityLock.cpp
+set(AM_AUDIO_CORE_SOURCES
   src/audio_v2/AsioExclusiveSink.cpp
   src/audio_v2/AudioCoreCoordinator.cpp
   src/audio_v2/AudioCoreRuntime.cpp
@@ -120,12 +116,27 @@ add_library(am_exclusive_hook SHARED
   src/audio_v2/ResampledPcmSource.cpp
   src/audio_v2/WasapiExclusiveSink.cpp
   src/UpnpXml.cpp)
+add_library(am_exclusive_hook SHARED
+  src/HookDll.cpp
+  src/IpcTransport.cpp
+  src/LocalOutputDevices.cpp
+  src/LosslessQualityLock.cpp
+  ${AM_AUDIO_CORE_SOURCES})
 target_include_directories(am_exclusive_hook PRIVATE
   src "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rigtorp-SPSCQueue/include")
 target_compile_definitions(am_exclusive_hook PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 oleaut32 uuid windowscodecs advapi32 avrt
   ws2_32 winhttp msxml6 bcrypt iphlpapi)
 set_target_properties(am_exclusive_hook PROPERTIES OUTPUT_NAME "am-exclusive-hook")
+
+# Replays Apple callback order with synthetic PCM. Stops before opening a device.
+add_executable(am_exclusive_graph_selftest EXCLUDE_FROM_ALL
+  tests/GraphSelfTest.cpp ${AM_AUDIO_CORE_SOURCES})
+target_include_directories(am_exclusive_graph_selftest PRIVATE
+  src "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rigtorp-SPSCQueue/include")
+target_compile_definitions(am_exclusive_graph_selftest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(am_exclusive_graph_selftest PRIVATE ole32 oleaut32 uuid windowscodecs advapi32
+  avrt ws2_32 winhttp msxml6 bcrypt iphlpapi)
 
 add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp
   src/LocalOutputDevices.cpp)

@@ -73,6 +73,7 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
     config_ = config;
     sourceFormat_ = config.sink.format;
     config_.sink.sourceReadyEvent = sourceReadyEvent_;
+    if (config.sinkKind == AudioSinkKind::Dlna) config_.sink.dlnaStartupClock = &dlnaStartupClock_;
     token_ = *token;
     nextSequence_ = 0;
     verifier_.Reset(sourceFormat_, config_.mediaGeneration);
@@ -85,6 +86,13 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
     capturedFrames_.store(0, std::memory_order_release);
     droppedFrames_.store(0, std::memory_order_release);
     return S_OK;
+}
+
+std::uint32_t AudioCoreCoordinator::CompletedOpenHomeId(const DlnaTarget& next) const noexcept {
+    const auto& previous = config_.sink.dlna;
+    if (!sink_ || config_.sinkKind != AudioSinkKind::Dlna || previous.udn.empty() ||
+        previous.udn != next.udn || previous.location != next.location) return 0;
+    return static_cast<const DlnaSink&>(*sink_).CompletedOpenHomeId();
 }
 
 void AudioCoreCoordinator::Disable() noexcept {
@@ -103,6 +111,9 @@ void AudioCoreCoordinator::Disable() noexcept {
         sink_->Close();
         sink_.reset();
     }
+    dlnaStartupClock_.Request(false);
+    dlnaStartupClock_.Recover(false);
+    dlnaStartupClock_.queueHigh.store(false, std::memory_order_release);
     resampledSource_.Reset();
     source_.reset();
     if (queue_) queue_->Clear();
@@ -119,6 +130,14 @@ void AudioCoreCoordinator::Disable() noexcept {
 bool AudioCoreCoordinator::PushResult(bool pushed, std::uint32_t frames) noexcept {
     if (pushed) {
         capturedFrames_.fetch_add(frames, std::memory_order_relaxed);
+        // During synchronous Playlist.Play the runtime worker cannot update
+        // its queue mirror. Cancel fast ticks directly if the producer stalls.
+        if (config_.sinkKind == AudioSinkKind::Dlna) {
+            const auto size = queue_->Size();
+            dlnaStartupClock_.queueHigh.store(size >= queue_->Capacity() * 2 / 3,
+                                              std::memory_order_release);
+            if (size >= queue_->Capacity() / 3) dlnaStartupClock_.Request(false);
+        }
         // The producer notification exists only to restart a sink that had to
         // stop for source starvation. Signaling it for every healthy P0 block
         // needlessly wakes the real-time render thread at producer cadence.

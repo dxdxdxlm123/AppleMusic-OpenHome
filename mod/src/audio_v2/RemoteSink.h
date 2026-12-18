@@ -34,13 +34,13 @@ enum class HostMessageType : std::uint32_t {
 // identical; PcmFormat is POD and contains no pointers. Bump kHostProtocol
 // whenever the layout changes - the host refuses older/newer peers, and the
 // hook falls back to its in-process sinks.
-inline constexpr std::uint32_t kHostProtocolVersion = 5;
+inline constexpr std::uint32_t kHostProtocolVersion = 6;
 
 // v5: both peers must be built from the same source revision. The old v4
 // handshake only compared a protocol number, so a freshly built hook could
 // silently pair with an online audiohost that lacked the matching EOS path.
 // Bump this whenever the wire behaviour changes, not just the struct layout.
-inline constexpr std::uint64_t kHostBuildId = 0x4F524930'4E763036ULL; // "ORIONv06"
+inline constexpr std::uint64_t kHostBuildId = 0x4F524930'4E763037ULL; // "ORIONv07"
 
 // v0.3.5: hook-side hint for ring depth, in seconds at the source rate
 // (replaces the old fixed 10 s). The audiohost owns the final capacity
@@ -85,6 +85,8 @@ struct HostMessage final {
     wchar_t raatVersion[64]{};
     // RAAT: control port.
     std::uint32_t raatControlPort{0};
+    std::uint32_t initialPositionMs{};
+    std::uint64_t seekCommitTick{};
 };
 
 inline constexpr wchar_t kHostPipePrefix[] = L"\\\\.\\pipe\\AMEAudioHost_";

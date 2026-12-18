@@ -44,6 +44,7 @@ bit-perfect 输出通路：
 - Windows 11 x64
 - Windows 版 Apple Music 文件版本 `1.6.4.90`（初始开发版本）与 `1.7.0.156`（已重新验证）
 - 已验证包/框架版本 `1.1540.23042.0`、`1.1792.39682.0`、`1.1792.39942.0` x64
+- 对 `1.1795.14598.0` x64（文件版本 `1.7.3.57`），已离线核对 CoreMedia 3365.14 的音质过滤函数，并用本机日志中的启动顺序做了回归测试。手机端实际播放仍需实测。
 
 本项目仅在上述开发与测试版本中完成验证，不保证在其他 Apple Music 版本上的运行效果。
 
@@ -218,6 +219,7 @@ before running it.
 - Windows 11 x64
 - Apple Music for Windows file version `1.6.4.90` (original development build) and `1.7.0.156` (re-verified)
 - Verified package/framework builds `1.1540.23042.0`, `1.1792.39682.0` and `1.1792.39942.0` x64
+- For `1.1795.14598.0` x64 (file version `1.7.3.57`), offline checks cover the CoreMedia 3365.14 filter functions and the startup order observed in local logs. Playback on a physical phone still needs verification.
 
 This project has only been validated with the development and test versions listed above. Its behavior on other Apple Music versions is not guaranteed.
 

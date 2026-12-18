@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -53,6 +54,61 @@ public:
     // accepted metadata chunk is added once; TotalBytes is the final immutable
     // entity size used by HTTP and DIDL. Malformed chunks are ignored.
     std::uint64_t TotalBytes() const noexcept { return totalBytes_; }
+    // Configured before the URL is published. A short metadata probe never
+    // enables decoder read-ahead. Only the Android playback GET does.
+    void EnableAndroidStartup(std::uint64_t frames, std::uint64_t earliestStart,
+                              std::uint32_t startupWindowMs) noexcept {
+        androidStartup_ = true;
+        androidEarliestStart_ = earliestStart;
+        androidStartupWindowMs_ = startupWindowMs;
+        if (frames && totalBytes_ > HeaderBytes()) {
+            // Include verbatim FLAC framing overhead. Pacing raw PCM byte
+            // counts alone adds seconds of unsent data on long tracks.
+            androidByteRate_ = ((totalBytes_ - HeaderBytes()) * format_.sampleRate + frames - 1) / frames;
+        }
+    }
+    std::uint64_t AndroidByteRate() const noexcept { return androidByteRate_; }
+    std::uint32_t AndroidStartupWindowMs() const noexcept {
+        return androidStartupWindowMs_.load(std::memory_order_acquire);
+    }
+    void CheckAndroidPreroll() noexcept {
+        const auto ready = AndroidReadyTick();
+        if (AndroidStartupWindowMs() != DlnaStartupClock::kSeekWindowMs || !ready ||
+            GetTickCount64() < ready + 120) return;
+        // Play is still waiting for more media. Let a five-second renderer
+        // fill at accelerated speed, then retire its credit as on cold start.
+        androidStartupWindowMs_.store(DlnaStartupClock::kWindowMs, std::memory_order_release);
+    }
+    bool BeginAndroidPull() noexcept {
+        if (!androidStartup_) return false;
+        std::uint64_t expected = 0;
+        return androidPullTick_.compare_exchange_strong(expected, GetTickCount64());
+    }
+    bool NeedsStartupPcm() const noexcept {
+        const auto tick = androidPullTick_.load(std::memory_order_acquire);
+        if (!tick || GetTickCount64() - tick >= 2000 || !bytesPerFrame_) return false;
+        const auto rate = static_cast<std::uint64_t>(format_.sampleRate);
+        const auto byteRate = androidByteRate_ ? androidByteRate_ : rate * bytesPerFrame_;
+        return BytesWritten() < byteRate * AndroidStartupWindowMs() / 1000 &&
+               UnsentFrames() < rate / 2;
+    }
+    // Count the primary Android GET only. Probes and Range retries must not
+    // earn another burst or be mistaken for audio available to the player.
+    void NoteAndroidProgress(std::uint64_t payload, std::uint64_t bytesPerSecond) noexcept {
+        const auto startupDurationMs = std::min<std::uint32_t>(AndroidStartupWindowMs(), 5000u);
+        const auto startupBytes = bytesPerSecond * startupDurationMs / 1000u;
+        if (!bytesPerSecond || payload < startupBytes) return;
+        androidSentMs_.store(payload * 1000 / bytesPerSecond, std::memory_order_release);
+        if (!androidReadyTick_.load(std::memory_order_relaxed))
+            androidReadyTick_.store(std::max<std::uint64_t>(GetTickCount64(), androidEarliestStart_),
+                                    std::memory_order_release);
+    }
+    std::uint64_t AndroidReadyTick() const noexcept {
+        return androidReadyTick_.load(std::memory_order_acquire);
+    }
+    std::uint64_t AndroidSentMs() const noexcept {
+        return androidSentMs_.load(std::memory_order_acquire);
+    }
     static constexpr std::uint64_t kWavHeaderBytes = 44; // no-metadata default
     std::uint64_t HeaderBytes() const noexcept { return wavPrefix_.size(); }
     const std::vector<BYTE>& WavPrefix() const noexcept { return wavPrefix_; }
@@ -133,6 +189,28 @@ public:
     }
     std::uint64_t BytesWritten() const noexcept {
         return bytesWritten_.load(std::memory_order_acquire);
+    }
+    // File payload only. Replayed probe data and retained Range history are
+    // not outstanding audio. A second GET must not advance the clock twice.
+    void NotePayloadSent(std::uint64_t startOffset, std::uint64_t endOffset) noexcept {
+        auto last = sentThrough_.load(std::memory_order_relaxed);
+        // A suffix-only probe must never certify a hole in the middle.
+        while (startOffset <= last && last < endOffset && !sentThrough_.compare_exchange_weak(
+                   last, endOffset, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    bool SentThrough(std::uint64_t offset) const noexcept {
+        return sentThrough_.load(std::memory_order_acquire) >= offset;
+    }
+    std::uint64_t UnsentFrames() const noexcept {
+        // File FLAC is verbatim, so the few framing bytes per 4096 samples
+        // only affect the current backlog estimate. Live FLAC is variable-rate.
+        if (!bytesPerFrame_ || shape_ == DlnaStreamShape::FlacLive) return 0;
+        const auto written = BytesWritten();
+        const auto sent = sentThrough_.load(std::memory_order_acquire);
+        return written > sent ? (written - sent) / bytesPerFrame_ : 0;
+    }
+    bool AllPayloadSent() const noexcept {
+        return EndOfStream() && SentThrough(BytesWritten());
     }
     // Total readers ever created for this session, including ones that have
     // since detached. The DlnaSink startup gate uses this to tell "the
@@ -216,6 +294,14 @@ private:
     std::atomic<bool> delivered_{false};
     std::atomic<std::uint64_t> bytesServed_{0};
     std::atomic<std::uint64_t> bytesWritten_{0};
+    std::atomic<std::uint64_t> sentThrough_{0};
+    bool androidStartup_{};
+    std::atomic<std::uint32_t> androidStartupWindowMs_{DlnaStartupClock::kWindowMs};
+    std::uint64_t androidByteRate_{};
+    std::uint64_t androidEarliestStart_{};
+    std::atomic<std::uint64_t> androidPullTick_{};
+    std::atomic<std::uint64_t> androidReadyTick_{};
+    std::atomic<std::uint64_t> androidSentMs_{};
     std::atomic<std::uint64_t> readersCreated_{0};
     // Absolute byte offset one past the newest byte in the ring. Each active
     // reader ID maps to its absolute read cursor; the oldest retained byte is
@@ -225,6 +311,7 @@ private:
     // file-shaped session must not discard the head of the stream.
     bool rangeRequested_{false};
     std::map<std::uint64_t, ReaderState> readers_;
+    std::uint64_t lastReaderDetachedTick_{};
     std::uint64_t nextReaderId_{1};
     // Absolute offsets at which each Append began. For live FLAC these are
     // frame boundaries, so a 206 resume can be aligned to a decodable start.
@@ -258,6 +345,7 @@ public:
 
     void AddSession(const std::shared_ptr<DlnaStreamSession>& session);
     void RemoveSession(const std::wstring& token);
+    std::uint64_t BytesServed() const noexcept;
     // Live-mode alias: `alias` resolves to the session the renderer should
     // pull *right now*. The alias persists across per-track session rotation,
     // so the URL handed to the playlist never expires mid-playback and the

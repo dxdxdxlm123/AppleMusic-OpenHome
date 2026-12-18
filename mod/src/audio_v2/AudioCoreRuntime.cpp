@@ -1,4 +1,5 @@
 #include "AudioCoreRuntime.h"
+#include "DlnaSink.h"
 #include "LocalPlaybackTuning.h"
 #include "../AudioErrors.h"
 #include "../AudioFormatPolicy.h"
@@ -246,6 +247,7 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     AdvanceEventEpochLocked();
     RetireCaptureLocked(false);
     registry_.RetireAll();
+    pendingCompressedBits_ = 0;
     graphUnit_ = nullptr;
     graphOutputUnit_ = nullptr;
     graphConverter_ = nullptr;
@@ -341,6 +343,8 @@ void AudioCoreRuntime::SetOutputProfile(const OutputProfile& profile) noexcept {
     ControlScope lock(*this);
     if (requested.SameAs(current)) return;
 
+    seekCommitTick_ = 0;
+    completedPlaylistId_ = 0;
     outputKind_ = requested.kind;
     dlnaTarget_ = requested.dlna;
     raatTarget_ = requested.raat;
@@ -370,6 +374,7 @@ void AudioCoreRuntime::NotifyTrackChanged(std::uint64_t playerItem) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
     coordinator_.NotifyTrackChanged();
+    seekCommitTick_ = 0;
     // Nothing bound yet (or already torn down): the next bind will start the
     // stream from scratch anyway.
     if (!graphBound_ && coordinator_.Phase() == AudioCoreGatePhase::Off) return;
@@ -475,6 +480,7 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
 void AudioCoreRuntime::OnTransportSelectionArm(std::uint64_t epoch) noexcept {
     if (!UiEnabled() || epoch == 0) return;
     ControlScope lock(*this);
+    completedPlaylistId_ = 0;
     directSelectionSkipEpoch_.store(0, std::memory_order_release);
     directSelectionArmGeneration_.store(
         boundMediaGeneration_.load(std::memory_order_acquire), std::memory_order_release);
@@ -525,6 +531,8 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
                                               std::memory_order_release);
     }
     ControlScope lock(*this);
+    completedPlaylistId_ = 0;
+    seekCommitTick_ = 0;
     if (transportSkip) {
         const auto armedGeneration =
             transportSkipArmGeneration_.load(std::memory_order_acquire);
@@ -647,7 +655,11 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     if (!UiEnabled() || epoch == 0) return;
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
     ControlScope lock(*this);
-    if (epoch < latestSeekEpoch_) return;
+    if (epoch <= latestSeekEpoch_) return;
+    seekCommitTick_ = 0;
+    activateRetryCount_ = 0;
+    nextActivateRetryTick_ = 0;
+    completedPlaylistId_ = 0;
     AdvanceEventEpochLocked();
     latestSeekEpoch_ = epoch;
     seekFence_ = true;
@@ -663,7 +675,12 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
 void AudioCoreRuntime::OnTransportSeekCommit(std::uint64_t epoch) noexcept {
     if (!UiEnabled() || epoch == 0) return;
     ControlScope lock(*this);
-    if (epoch != latestSeekEpoch_) return;
+    if (epoch != latestSeekEpoch_ || !seekFence_ || seekFenceReleaseTick_) return;
+    if (ResolvedEngine() == EffectiveEngine::Dlna) {
+        seekCommitTick_ = GetTickCount64();
+        const auto position = CurrentDlnaPlaybackPosition();
+        seekRestartPositionMs_ = position.valid && position.stampTick >= seekCommitTick_ ? position.positionMs : 0;
+    }
     AdvanceEventEpochLocked();
     // Drop any transient generation accumulated during the drag, then require
     // a genuinely quiet control-plane window before endpoint activation. Any
@@ -672,7 +689,7 @@ void AudioCoreRuntime::OnTransportSeekCommit(std::uint64_t epoch) noexcept {
     RetireCaptureLocked(true);
     TryBindGraphLocked();
     seekFence_ = true;
-    seekFenceReleaseTick_ = GetTickCount64() + 500;
+    seekFenceReleaseTick_ = GetTickCount64() + (seekCommitTick_ ? 200u : 500u);
     Wake();
 }
 
@@ -752,13 +769,14 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
             ArmPendingCaptureLocked(refreshed);
         }
     }
-    const auto pendingRate = pendingCompressedRate_.load(std::memory_order_acquire);
-    const auto pendingChannels = pendingCompressedChannels_.load(std::memory_order_acquire);
-    const auto pendingBits = pendingCompressedBits_.load(std::memory_order_acquire);
+    const auto pendingRate = pendingCompressedRate_;
+    const auto pendingChannels = pendingCompressedChannels_;
+    const auto pendingBits = pendingCompressedBits_;
     if (source.formatId == kAlac || source.formatId == kQlac) {
         if (pendingRate == destination.sampleRate && pendingChannels == destination.channelsPerFrame &&
             IsSupportedSourceDepth(static_cast<std::uint16_t>(pendingBits))) {
             registry_.UpdateSourcePrecision(converter, pendingBits, pendingRate, pendingChannels);
+            if (converter == pendingCompressedConverter_) TryBindLateDecoderLocked();
         }
     }
 }
@@ -789,9 +807,12 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
                                                   std::uint32_t sampleRate,
                                                   std::uint32_t channels) noexcept {
     if (!UiEnabled()) return;
-    pendingCompressedRate_.store(sampleRate, std::memory_order_release);
-    pendingCompressedChannels_.store(channels, std::memory_order_release);
-    pendingCompressedBits_.store(sourceBitDepth, std::memory_order_release);
+    ControlScope lock(*this);
+    if (!UiEnabled()) return;
+    pendingCompressedConverter_ = graphBound_ ? nullptr : converter;
+    pendingCompressedRate_ = sampleRate;
+    pendingCompressedChannels_ = channels;
+    pendingCompressedBits_ = sourceBitDepth;
     void* matchedConverter = nullptr;
     const bool direct = registry_.UpdateSourcePrecision(
         converter, sourceBitDepth, sampleRate, channels);
@@ -801,7 +822,6 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
     } else {
         matchedConverter = converter;
     }
-    ControlScope lock(*this);
     if (!graphConverter_ && graphUnit_ && graphRate_ == sampleRate &&
         graphChannels_ == channels) {
         void* candidate = matchedConverter;
@@ -948,6 +968,7 @@ void AudioCoreRuntime::OnConverterDisposed(void* converter) noexcept {
     if (!UiEnabled() || !converter) return;
     ControlScope lock(*this);
     registry_.Retire(converter);
+    if (pendingCompressedConverter_ == converter) pendingCompressedConverter_ = nullptr;
     if (boundConverter_.load(std::memory_order_acquire) == converter &&
         RetireDirectSelectionLocked()) {
         Wake();
@@ -1201,6 +1222,12 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
     graphChannels_ = channels;
     graphSourceBits_ = sourceBitDepth;
     graphObservationId_ = observationId;
+    waitingForDlnaDecoder_ = ResolvedEngine() == EffectiveEngine::Dlna &&
+        !graphBound_ && !candidateConverter && sampleRate >= 8000 && sampleRate <= 768000 &&
+        channels == 2 && !endOfStreamDrainPending_ && !streamingProducerDrainPending_;
+    // Initialization can race the two property queries between cookie and
+    // registration. Keep that in-flight cookie across parent/child init only.
+    if (graphStarted_ || !waitingForDlnaDecoder_) pendingCompressedConverter_ = nullptr;
     graphStarted_ = false;
     RebindDiag(callbacks_, L"init", graphRate_, reinterpret_cast<std::uintptr_t>(candidateConverter),
                graphIdentityChanged, endOfStreamDrainPending_,
@@ -1219,17 +1246,18 @@ void AudioCoreRuntime::OnAudioUnitStarted(void* unit) noexcept {
     if (graphUnit_ == unit) {
         graphStarted_ = true;
         TryBindGraphLocked();
-    } else if ((graphBound_ || pendingGraphBind_.converter) && graphUnit_ && unit) {
+    } else if ((graphBound_ || pendingGraphBind_.converter || waitingForDlnaDecoder_) &&
+               graphUnit_ && unit) {
         // Apple starts the hardware-output parent AudioUnit (for example
         // auou/7820) after initializing the child graph AudioUnit that owns
-        // the P0 converter (7823). The child identity is already fixed by
-        // the stream-format commit and bound converter, so this first parent
-        // start is the graph-start edge for activation purposes.
+        // the P0 converter (7823). On a cold DLNA start the decoder cookie
+        // can follow both starts. Keep this edge for the initialized child.
         graphStarted_ = true;
         graphOutputUnit_ = unit;
     }
     userPauseIntent_ = false;
     nativeStartedAfterUserPause_ = false;
+    TryBindLateDecoderLocked();
     TryResumePausedSinkLocked();
     TryActivateLocked();
     Wake();
@@ -1958,6 +1986,29 @@ AudioCoreRuntimeStats AudioCoreRuntime::Stats() const noexcept {
     };
 }
 
+void AudioCoreRuntime::TryBindLateDecoderLocked() noexcept {
+    // A cookie can precede registration of Apple's internal ALAC decoder.
+    // Do not promote a temporary QLAC probe or a prefetched successor just
+    // because it has the same rate. Stop/retirement cancels this opportunity.
+    if (!waitingForDlnaDecoder_ || !graphStarted_ || !graphUnit_ || graphConverter_ ||
+        graphBound_ || pendingGraphBind_.converter || endOfStreamDrainPending_ ||
+        streamingProducerDrainPending_ || graphPaused_ || userPauseIntent_ || seekFence_ ||
+        ResolvedEngine() != EffectiveEngine::Dlna || !pendingCompressedConverter_ ||
+        graphRate_ != pendingCompressedRate_ || graphChannels_ != pendingCompressedChannels_ ||
+        (graphSourceBits_ && graphSourceBits_ != pendingCompressedBits_)) return;
+    ConverterRegistrationSnapshot snapshot{};
+    if (!registry_.Snapshot(pendingCompressedConverter_, snapshot)) return;
+    const auto& reg = snapshot.registration;
+    if ((reg.encodedFormat != kAlac && reg.encodedFormat != kQlac) ||
+        reg.outputFormat.sampleRate != graphRate_ || reg.outputFormat.channels != graphChannels_ ||
+        !reg.sourceBitDepth || reg.sourceBitDepth != pendingCompressedBits_) return;
+    graphConverter_ = reg.converter;
+    RebindDiag(callbacks_, L"late-decoder", graphRate_, reinterpret_cast<std::uintptr_t>(graphConverter_),
+               reg.sourceBitDepth, reg.observationId);
+    TryBindGraphLocked();
+    Wake();
+}
+
 void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     if (!UiEnabled() || !graphUnit_ || graphRate_ < 8000 || graphRate_ > 768000 ||
         graphChannels_ != 2) {
@@ -2060,6 +2111,12 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
 
     AdvanceEventEpochLocked();
     if (graphBound_) RetireCaptureLocked(true);
+    auto afterId = pendingGraphBind_.converter == graphConverter_ &&
+        pendingGraphBind_.registrationId == snapshot.registrationId ? pendingGraphBind_.openHomeAfterId : 0u;
+    if (!afterId && completedPlaylistId_ && GetTickCount64() < completedPlaylistExpiry_ &&
+        !seekFence_ && !userPauseIntent_ && !transportSkipArmEpoch_.load(std::memory_order_acquire))
+        afterId = completedPlaylistId_;
+    completedPlaylistId_ = 0;
     pendingGraphBind_ = {};
 
     const bool localSignedInt32 = ammod::audio::IsUnsupportedLocalInt32(
@@ -2088,6 +2145,10 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     config.sinkKind = outputKind_;
     config.sink.streamBufferMs = streamBufferMs_;
     config.sink.dlna = dlnaTarget_;
+    config.sink.openHomeAfterId = seekCommitTick_ ? 0 : afterId;
+    config.sink.seekRestart = seekCommitTick_ != 0;
+    config.sink.initialPositionMs = seekCommitTick_ ? seekRestartPositionMs_ : 0;
+    config.sink.seekCommitTick = seekCommitTick_;
     config.sink.raat = raatTarget_;
     config.sink.format = format;
     config.sink.allowResampling = allowConversion;
@@ -2185,6 +2246,8 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     boundConverter_.store(graphConverter_, std::memory_order_release);
     boundMediaGeneration_.store(generation, std::memory_order_release);
     graphBound_ = true;
+    waitingForDlnaDecoder_ = false;
+    pendingCompressedConverter_ = nullptr;
     // Only local (raw-LPCM) sources are eligible for the starved-binding
     // replacement; compressed streaming generations never are.
     boundLocalPcm_ = snapshot.registration.encodedFormat == kAppleLinearPcm;
@@ -2201,14 +2264,13 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     // The local deep reservoir is deliberately NOT a cutover gate: Apple Music
     // may only decode a few seconds ahead, and raising the gate would deadlock
     // playback. It only widens the queue and moves the pump water marks.
-    // DLNA additionally needs its configured network reservoir before the
-    // device is told to play; the queue has room for 5-12 seconds of P0.
+    // DLNA can negotiate the device while the remaining reserve is filling.
     requiredPrebufferFrames_ = std::max<std::uint32_t>(
         config.sink.periodFrames ? config.sink.periodFrames * 5u : 0u,
         std::max<std::uint32_t>(1u, format.sampleRate / 10u));
     if (ResolvedEngine() == EffectiveEngine::Dlna) {
         const auto networkFrames = static_cast<std::uint64_t>(format.sampleRate) *
-            std::max<std::uint32_t>(streamBufferMs_, 200u) / 1000u;
+            DlnaStartupMs(streamBufferMs_) / 1000u;
         requiredPrebufferFrames_ = std::max<std::uint32_t>(
             requiredPrebufferFrames_,
             static_cast<std::uint32_t>(std::min<std::uint64_t>(networkFrames, 4000000u)));
@@ -2259,7 +2321,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
 
 void AudioCoreRuntime::ExtendSeekQuietPeriodLocked() noexcept {
     if (!seekFence_ || seekFenceReleaseTick_ == 0) return;
-    seekFenceReleaseTick_ = GetTickCount64() + 500;
+    seekFenceReleaseTick_ = GetTickCount64() + (seekCommitTick_ ? 200u : 500u);
 }
 
 void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noexcept {
@@ -2313,6 +2375,30 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
     }
 }
 
+bool AudioCoreRuntime::RetryActivationLocked(HRESULT error) noexcept {
+    const bool dlna = ResolvedEngine() == EffectiveEngine::Dlna;
+    const bool transient = dlna
+        ? error == E_UNEXPECTED || error == ammod::audio::kDlnaControlFailed ||
+          error == ammod::audio::kDlnaStreamFailed
+        : error == ammod::audio::kRaatControlFailed || error == ammod::audio::kRaatStreamFailed;
+    void* converter = boundConverter_.load(std::memory_order_acquire);
+    if (!transient || activateRetryCount_ >= (dlna ? 4u : 2u) || !converter ||
+        !UiEnabled() || !graphStarted_ || !nativeStarted_ || userPauseIntent_) return false;
+
+    const auto attempt = ++activateRetryCount_;
+    RebindDiag(callbacks_, L"activate-retry", attempt, static_cast<std::uint32_t>(error),
+               reinterpret_cast<std::uintptr_t>(converter));
+    nextActivateRetryTick_ = GetTickCount64() + (attempt == 1 ? 600u : attempt == 2 ? 1200u : 2000u);
+    // A failed native prepare leaves the capture queue intact. Keep its head.
+    if (coordinator_.Phase() != AudioCoreGatePhase::Capturing) {
+        RetireCaptureLocked(true);
+        graphConverter_ = converter;
+        TryBindGraphLocked();
+    }
+    Wake();
+    return true;
+}
+
 void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (userPauseIntent_ && (!nativeStarted_ || !graphStarted_)) return;
     if (seekFence_) {
@@ -2359,6 +2445,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
             nativeGraphHandoffPending_.store(false, std::memory_order_release);
         }
         nativeHandoffPending_.store(false, std::memory_order_release);
+        if (RetryActivationLocked(graphHandoff)) return;
         Emit(AudioCoreRuntimeEvent::Faulted, graphHandoff);
         RetireCaptureLocked(false);
         registry_.RetireAll();
@@ -2376,6 +2463,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
             nativeGraphHandoffPending_.store(false, std::memory_order_release);
             if (SUCCEEDED(resume)) graphStarted_ = true;
         }
+        if (RetryActivationLocked(handoff)) return;
         Emit(AudioCoreRuntimeEvent::Faulted, handoff);
         RetireCaptureLocked(false);
         registry_.RetireAll();
@@ -2401,6 +2489,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
             nativeGraphHandoffPending_.store(false, std::memory_order_release);
             if (SUCCEEDED(resume)) graphStarted_ = true;
         }
+        if (RetryActivationLocked(open)) return;
         const bool playbackRejected = ammod::audio::IsPlaybackRejection(open);
         Emit(AudioCoreRuntimeEvent::Faulted, open);
         RetireCaptureLocked(playbackRejected);
@@ -2425,31 +2514,14 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
             nativeGraphHandoffPending_.store(false, std::memory_order_release);
             if (SUCCEEDED(resume)) graphStarted_ = true;
         }
-        const bool transientNetworkError =
-            start == ammod::audio::kRaatControlFailed ||
-            start == ammod::audio::kRaatStreamFailed ||
-            start == ammod::audio::kDlnaControlFailed ||
-            start == ammod::audio::kDlnaStreamFailed;
-        void* retryConverter = boundConverter_.load(std::memory_order_acquire);
-        if (transientNetworkError && activateRetryCount_ < 2u && retryConverter &&
-            UiEnabled() && graphStarted_ && nativeStarted_) {
-            const std::uint32_t nextAttempt = activateRetryCount_ + 1u;
-            RebindDiag(callbacks_, L"activate-retry", nextAttempt,
-                       static_cast<std::uint64_t>(static_cast<std::uint32_t>(start)),
-                       reinterpret_cast<std::uintptr_t>(retryConverter));
-            RetireCaptureLocked(true);
-            activateRetryCount_ = nextAttempt;
-            nextActivateRetryTick_ = GetTickCount64() + (nextAttempt == 1u ? 600u : 1200u);
-            graphConverter_ = retryConverter;
-            TryBindGraphLocked();
-            Wake();
-            return;
-        }
+        if (RetryActivationLocked(start)) return;
         Emit(AudioCoreRuntimeEvent::Faulted, start);
         RetireCaptureLocked(false);
         registry_.RetireAll();
         return;
     }
+    seekCommitTick_ = 0;
+    seekRestartPositionMs_ = 0;
     activateRetryCount_ = 0;
     nextActivateRetryTick_ = 0;
     if (callbacks_.finalizeNativeHandoff) {
@@ -2508,6 +2580,17 @@ void AudioCoreRuntime::FinalizeEndOfStreamDrainLocked() noexcept {
 
     // SRC completion requires device-clock drain evidence after terminal
     // submission; native-rate output now uses the same device-clock drain.
+    // Apple can create the next graph only after this one retires. Preserve
+    // the delivered file's playlist position without waiting under the lock.
+    if (complete && !seekFence_ && !DirectSelectionArmed() && !userPauseIntent_ &&
+        !transportSkipArmEpoch_.load(std::memory_order_acquire)) {
+        const auto id = coordinator_.CompletedOpenHomeId(dlnaTarget_);
+        if (pendingGraphBind_.converter) pendingGraphBind_.openHomeAfterId = id;
+        else if (id) {
+            completedPlaylistId_ = id;
+            completedPlaylistExpiry_ = GetTickCount64() + 8000;
+        }
+    }
     RetireCompletedCaptureLocked(drainedConverter);
 
     if (localSuccessor) {
@@ -2607,6 +2690,8 @@ void AudioCoreRuntime::TryBindPendingGraphLocked() noexcept {
 }
 
 void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture) noexcept {
+    waitingForDlnaDecoder_ = false;
+    pendingCompressedConverter_ = nullptr;
     RebindDiag(callbacks_, L"retire", keepGraph, keepPendingCapture, graphBound_,
                reinterpret_cast<std::uintptr_t>(boundConverter_.load(std::memory_order_acquire)),
                endOfStreamDrainPending_, streamingProducerDrainPending_);
@@ -2615,6 +2700,10 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
     resumeProducerFrames_ = 0;
     nativeStartedAfterUserPause_ = false;
     if (!keepGraph) {
+        if (!UiEnabled()) {
+            completedPlaylistId_ = 0;
+            seekCommitTick_ = 0;
+        }
         userPauseIntent_ = false;
         pausedPlaybackGeneration_ = 0;
         pausedPlaybackItem_ = 0;
@@ -2687,6 +2776,8 @@ std::uint32_t AudioCoreRuntime::NativePumpPeriodMs() const noexcept {
     const auto sampleRate = nativePumpSampleRate_.load(std::memory_order_acquire);
     const auto bufferedFrames = nativePumpBufferedFrames_.load(std::memory_order_acquire);
     if (!UiEnabled() || sampleRate < 8000 || sampleRate > 768000) return kNominalMs;
+    if (coordinator_.DlnaStartupRequested()) return DlnaStartupClock::kPeriodMs;
+    if (coordinator_.DlnaRecoveryRequested()) return DlnaStartupClock::kRecoveryPeriodMs;
 
     // Keep a modest load-jitter reservoir without returning to the old 1+ s
     // pause-latency buffer. 300-500 ms gives the producer substantially more

@@ -50,6 +50,7 @@ public:
     // OpenHome Playlist / Time / Volume / Info. These are the primary path for
     // OpenHome renderers; AVTransport remains the transport-control fallback.
     bool OpenHomeDeleteAll(const DlnaTarget& target, std::wstring& error) noexcept;
+    bool OpenHomePlaylistId(const DlnaTarget& target, std::uint32_t& id, std::wstring& error) noexcept;
     bool OpenHomeDelete(const DlnaTarget& target, std::uint32_t id, std::wstring& error) noexcept;
     // Legacy OpenHome (v0 draft) exposes Playlist.Write(Id, Uris, Titles) instead
     // of Insert. hifi-relay drives such devices with Write + Playlist.Play.

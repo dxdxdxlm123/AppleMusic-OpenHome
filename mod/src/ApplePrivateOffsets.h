@@ -14,14 +14,15 @@
 //   1.6.4.90   / package 1.1540.23042.0  - CoreMedia 1.2 (3310.2)
 //   1.1792.39682.0 / package 1.1792.39682.0 - CoreMedia 1.2 (3365.13)
 //   1.7.0.156  / package 1.1792.39942.0  - CoreMedia 1.2 (3365.13)
+//   1.7.3.57   / package 1.1795.14598.0  - CoreMedia 1.2 (3365.14)
 // The 1.1792.39942.0 package ships the same CoreMedia 3365.13 prologues at the
 // recorded RVAs; both 16-byte digests were re-verified on 2026-11-06, so the
 // quality lock needs no new profile for it.
 namespace ammod::apple_private {
 
 namespace verified_build {
-inline constexpr wchar_t kAppleMusicFileVersion[] = L"1.7.0.156";
-inline constexpr wchar_t kPackageVersion[] = L"1.1792.39942.0";
+inline constexpr wchar_t kAppleMusicFileVersion[] = L"1.7.3.57";
+inline constexpr wchar_t kPackageVersion[] = L"1.1795.14598.0";
 inline constexpr wchar_t kArchitecture[] = L"x64";
 } // namespace verified_build
 
@@ -57,8 +58,11 @@ inline constexpr BuildProfile kBuildProfiles[] = {
     // Apple Music 1.7.0.156 / package 1.1792.39942.0 reuses this same image:
     // both prologues hash to the digests below, so it needs no third profile.
     {L"CoreMedia 1.2 (3365.13) / AM 1.1792.39682.0", 0x007DC3A0, 0x007F4A60},
+    // 1.1795.14598.0 x64: verified both method-table slots, the unique
+    // simple prologue, and both ftreefilter references in the tree body.
+    {L"CoreMedia 1.2 (3365.14) / AM 1.1795.14598.0", 0x007DC6D0, 0x007F4D90},
 };
-// Image fingerprint. Both verified CoreMedia builds share the same function
+// Image fingerprint. All verified CoreMedia builds share the same function
 // prologues. Only SHA-256 digests of those short instruction sequences are kept
 // here: the check in LosslessQualityLock.cpp hashes kPrologueBytes of the loaded
 // image and compares digests. This preserves fail-closed version verification

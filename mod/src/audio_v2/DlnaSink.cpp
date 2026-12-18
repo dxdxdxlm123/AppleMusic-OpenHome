@@ -156,6 +156,9 @@ public:
     struct Info final : metadata::TrackSnapshot {
         bool valid{};
         std::uint64_t stampTick{};
+        std::uint32_t positionMs{};
+        bool hasPosition{};
+        std::uint64_t positionStampTick{};
     };
 
     static TrackMonitor& Instance() noexcept {
@@ -288,12 +291,26 @@ private:
             if (haveLine_) info_.stampTick = GetTickCount64();
             return;
         }
+        if (line.rfind("POS2\t", 0) == 0) {
+            std::uint32_t positionMs = 0;
+            if (metadata::detail::ParseUnsigned(std::string_view(line).substr(5), positionMs)) {
+                std::lock_guard lock(mutex_);
+                const auto now = GetTickCount64();
+                info_.positionMs = positionMs;
+                info_.positionStampTick = now;
+                info_.hasPosition = true;
+            }
+            return;
+        }
         metadata::TrackSnapshot track;
         if (!metadata::ParseTrackLine(line, track)) return;
         std::lock_guard lock(mutex_);
         static_cast<metadata::TrackSnapshot&>(info_) = std::move(track);
         info_.stampTick = GetTickCount64();
         info_.valid = !info_.title.empty();
+        info_.positionMs = 0;
+        info_.positionStampTick = 0;
+        info_.hasPosition = false;
         haveLine_ = true;
     }
 
@@ -309,6 +326,14 @@ private:
 };
 
 } // namespace
+
+DlnaPlaybackPosition CurrentDlnaPlaybackPosition() noexcept {
+    auto& monitor = TrackMonitor::Instance();
+    monitor.EnsureStarted();
+    const auto info = monitor.Snapshot(0);
+    if (!info.hasPosition || GetTickCount64() - info.positionStampTick > 1500) return {};
+    return {info.positionMs, info.positionStampTick, true};
+}
 
 DlnaSink::~DlnaSink() {
     Close();
@@ -440,7 +465,14 @@ bool DlnaSink::SetupStream() noexcept {
     // streaming the tail of the current track and may issue Range resume requests
     // if a connection drops. Aborting here is the exact defect that caused
     // "tail cut off" and "HTTP 410 unknown token".
+    std::uint64_t earliestStart = 0;
     if (session_) {
+        // A prefetch GET can arrive before the previous track is audible to
+        // its end. Never count that overlap as time already played.
+        const auto anchor = session_->AndroidReadyTick();
+        const auto now = GetTickCount64();
+        if (anchor && session_->EndOfStream() && anchor + prevTrackDurationMs_ > now)
+            earliestStart = std::min<std::uint64_t>(anchor + prevTrackDurationMs_, now + 5500);
         retiredSessions_.emplace_back(session_, GetTickCount64() + 300000);
         session_.reset();
     }
@@ -465,20 +497,18 @@ bool DlnaSink::SetupStream() noexcept {
     if (artworkUrl_.empty() && !trackMetadata_.artwork.empty()) {
         artworkUrl_ = server_.AddArtwork(trackMetadata_.artwork, trackMetadata_.artworkMime);
     }
+    const auto fullMs = trackDurationMsExact_ ? trackDurationMsExact_ : streamSeconds_ * 1000u;
+    const auto frames = DlnaRemainingFrames(fullMs, streamStartPositionMs_, format_.sampleRate);
+    // Some file decoders seek to sample zero on open. Limit nonzero packet
+    // timestamps to the phone's OpenHome FLAC route.
+    const bool phoneTimeline = target_.openHome && shape_ == DlnaStreamShape::FlacFile &&
+        target_.friendlyName.find(L"BubbleUPnP") != std::wstring::npos;
+    const auto firstSample = phoneTimeline
+        ? static_cast<std::uint64_t>(streamStartPositionMs_) * format_.sampleRate / 1000 : 0;
     if (DlnaStreamShapeUsesFlac(shape_)) {
-        // The file shape needs constant-size verbatim frames plus a published
-        // total; the live shape encodes real FLAC frames and declares
-        // total_samples = 0 ("unknown") in STREAMINFO, which every FLAC
-        // decoder accepts from a stream.
-        const bool verbatim = shape_ == DlnaStreamShape::FlacFile;
-        const std::uint64_t samples = verbatim
-            ? (trackDurationMsExact_ != 0
-                  ? static_cast<std::uint64_t>(trackDurationMsExact_) * format_.sampleRate / 1000ull
-                  : static_cast<std::uint64_t>(format_.sampleRate) *
-                        static_cast<std::uint64_t>(std::max<std::uint32_t>(streamSeconds_, 5)))
-            : 0;
+        const bool file = shape_ == DlnaStreamShape::FlacFile;
         flac_.Reset(format_.sampleRate, format_.channels, format_.containerBits,
-                    verbatim, samples);
+                    file, file ? frames : 0, firstSample);
     }
     // Renderers disagree about the WAV MIME spelling and several only accept
     // the one they advertise. Pick theirs when they name exactly one.
@@ -513,29 +543,15 @@ bool DlnaSink::SetupStream() noexcept {
             L" sinkProtocolInfo=" + sinkProtocolInfoText_);
     const auto bytesPerSecond = static_cast<std::uint64_t>(format_.sampleRate) *
         static_cast<std::uint64_t>(format_.channels) * (format_.containerBits / 8u);
-    // The entity length has to be announced before the first byte is written,
-    // so it is derived from the configured stream length rather than from what
-    // the producer eventually emits. Overshooting is safe: the renderer simply
-    // stops at the end of the real audio and waits for the next track's URL.
-    // Undershooting would truncate the song, so the value is a ceiling.
+    // Only the suffix exists on the wire. Keep the full duration in DIDL.
     if (shape_ == DlnaStreamShape::FlacLive) {
-        // Close-delimited: no length exists and none is claimed. The response
-        // carries neither Content-Length nor Transfer-Encoding.
         totalBytes_ = 0;
     } else if (shape_ == DlnaStreamShape::FlacFile) {
-        // Verbatim frames are fixed size, so the exact entity length is known
-        // before a single sample exists. That is what lets a live capture be
-        // announced as a normal file with Content-Length and byte ranges.
-        const std::uint64_t samples = trackDurationMsExact_ != 0
-            ? static_cast<std::uint64_t>(trackDurationMsExact_) * format_.sampleRate / 1000ull
-            : static_cast<std::uint64_t>(format_.sampleRate) *
-                  static_cast<std::uint64_t>(std::max<std::uint32_t>(streamSeconds_, 5));
         totalBytes_ = FlacEncoder::VerbatimSize(format_.sampleRate, format_.channels,
-                                                format_.containerBits, samples);
+                                                format_.containerBits, frames, firstSample);
     } else {
         totalBytes_ = DlnaStreamSession::kWavHeaderBytes +
-            bytesPerSecond * static_cast<std::uint64_t>(
-                std::max<std::uint32_t>(streamSeconds_, 5));
+            frames * format_.channels * (format_.containerBits / 8u);
         // Keep the 32-bit RIFF data size representable.
         totalBytes_ = std::min<std::uint64_t>(totalBytes_, 0x7FFF0000ull);
     }
@@ -565,7 +581,11 @@ bool DlnaSink::SetupStream() noexcept {
                 L" total=" + std::to_wstring(totalBytes_));
     }
     if (!wireMime.empty()) session_->SetMime(wireMime);
+    if (bufferMs_ <= 1000 && DlnaStreamShapeIsFile(shape_)) {
+        session_->EnableAndroidStartup(frames, earliestStart, DlnaStartupWindowMs(seekRestart_));
+    }
     server_.AddSession(session_);
+    publishedSession_.store(session_, std::memory_order_release);
     if (shape_ == DlnaStreamShape::FlacLive) {
         // The alias is minted once per sink open so the URL the playlist
         // learned stays valid for the whole session; only the session behind
@@ -583,6 +603,8 @@ bool DlnaSink::SetupStream() noexcept {
     // and are appended to the next session, so the renderer hears an
     // unbroken stream no matter how accurate the SMTC length was.
     sessionFramesProduced_ = 0;
+    recoveryStarted_ = recoveryDone_ = false;
+    queuedFile_ = false;
     if (shape_ == DlnaStreamShape::FlacLive && trackDurationMsExact_ == 0) {
         // With follow_track_duration=0 there is no real per-track boundary.
         // stream_seconds is only a fallback declaration length, not a reason
@@ -591,11 +613,7 @@ bool DlnaSink::SetupStream() noexcept {
         trackFramesExact_ = 0;
         DlnaLog(L"live fixed-duration rollover disabled");
     } else {
-        const auto boundaryMs = trackDurationMsExact_ != 0
-            ? static_cast<std::uint64_t>(trackDurationMsExact_)
-            : static_cast<std::uint64_t>(streamSeconds_) * 1000ull;
-        trackFramesExact_ = boundaryMs * format_.sampleRate / 1000ull;
-        if (trackFramesExact_ == 0) trackFramesExact_ = 1;
+        trackFramesExact_ = frames;
     }
     // The HTTP reader thread and the producer both walk this ring; pinning it
     // keeps either of them from taking a page fault mid-transfer.
@@ -611,6 +629,7 @@ bool DlnaSink::SetupStream() noexcept {
 }
 
 void DlnaSink::CloseStream() noexcept {
+    publishedSession_.store(nullptr, std::memory_order_release);
     // Session-only teardown. The HTTP server stays up so format retries can
     // reuse the same bound port; Close() is responsible for the full stop.
     // The live alias deliberately survives: a mid-playback GET on the old
@@ -634,7 +653,9 @@ void DlnaSink::RefreshTrackDurationFromSmtc(const std::wstring& previousTitle,
     GetPrivateProfileStringW(L"dlna", L"follow_track_duration", L"1", value,
                              static_cast<DWORD>(std::size(value)), IniPath().c_str());
     const bool followDuration = _wtoi(value) != 0;
-    const auto notBefore = GetTickCount64() + 300;
+    const bool fastFile = bufferMs_ <= 1000 && DlnaStreamShapeIsFile(shape_);
+    const auto notBefore = seekRestart_ && params_.seekCommitTick
+        ? params_.seekCommitTick : GetTickCount64() + (fastFile ? 1 : 300);
     auto& monitor = TrackMonitor::Instance();
     monitor.EnsureStarted();
     auto info = monitor.Snapshot(fastTrackChange ? 200u : 500u);
@@ -642,21 +663,32 @@ void DlnaSink::RefreshTrackDurationFromSmtc(const std::wstring& previousTitle,
     // item for the new one; require a bounded helper poll after this boundary.
     if (previousTitle.empty()) {
         const auto pollDeadline = GetTickCount64() + 600;
-        while (info.stampTick < notBefore && GetTickCount64() < pollDeadline) {
-            if (!previousTitle.empty() && producerStop_.load(std::memory_order_acquire)) return;
+        while ((info.stampTick < notBefore || (seekRestart_ && info.positionStampTick < notBefore)) &&
+               GetTickCount64() < pollDeadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             info = monitor.Snapshot(0);
         }
     }
-    const auto previous = trackMetadata_;
-    const auto deadline = GetTickCount64() + (fastTrackChange ? 400u : 600u);
+    const auto& previous = trackMetadata_;
+    // The source can be several seconds ahead of the system title. Do not
+    // publish a 600 s placeholder after a single stale poll. The old HTTP
+    // session keeps serving the tail while these first successor frames stay
+    // in the source queue. Bound the wait by the capture capacity at high rates.
+    const auto waitBegin = GetTickCount64();
+    const auto metadataWait = fastFile && followDuration ?
+        std::min(5500u, 700000000u / std::max(1u, params_.format.sampleRate)) :
+        (fastTrackChange ? 400u : 600u);
+    const auto deadline = GetTickCount64() + metadataWait;
     if (!previousTitle.empty()) {
         // Compare full identity, not duration/title alone (same-length tracks,
         // covers of the same song and different albums are all common).
-        while ((!info.valid || metadata::SameTrack(info, previous)) &&
+        while ((!info.valid || metadata::SameTrack(info, previous) ||
+                (followDuration && !info.durationMs)) &&
                GetTickCount64() < deadline) {
-            if (!previousTitle.empty() && producerStop_.load(std::memory_order_acquire)) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (producerStop_.load(std::memory_order_acquire)) return;
+            if (params_.dlnaStartupClock && params_.dlnaStartupClock->queueHigh.load(
+                    std::memory_order_acquire)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             info = monitor.Snapshot(0);
         }
     }
@@ -669,7 +701,8 @@ void DlnaSink::RefreshTrackDurationFromSmtc(const std::wstring& previousTitle,
     // Give SMTC's thumbnail a small bounded window before publishing the item.
     // Never restart the renderer just to update a late image. A missing cover
     // is safer than accidentally binding the previous track's artwork.
-    if (fresh && info.artwork.empty()) {
+    if (fresh && info.artwork.empty() && (!fastFile ||
+            (previousTitle.empty() && followDuration && !info.durationMs))) {
         const auto artDeadline = GetTickCount64() + 1200u;
         while (GetTickCount64() < artDeadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -684,16 +717,20 @@ void DlnaSink::RefreshTrackDurationFromSmtc(const std::wstring& previousTitle,
             // SMTC can enrich duration/artist/album after the title. Adopt the
             // latest complete candidate within the same deadline, not fallback.
             info = std::move(next);
-            if (!info.artwork.empty()) break;
+            if (!info.artwork.empty() || (fastFile && info.durationMs)) break;
         }
     }
     fresh = fresh && isFresh(info);
+    if (!previousTitle.empty()) {
+        previousMetadata_ = std::move(trackMetadata_);
+        previousMetadata_.artwork.clear();
+    }
     trackMetadata_ = fresh ? static_cast<const metadata::TrackSnapshot&>(info)
                            : metadata::TrackSnapshot{};
     artworkUrl_.clear();
     lastTrackTitle_ = fresh ? info.title : std::wstring();
     trackDurationMsExact_ = 0;
-    if (followDuration && fresh && info.durationMs >= 10000 &&
+    if (followDuration && fresh && info.durationMs > 0 &&
         info.durationMs <= 4ull * 3600ull * 1000ull) {
         streamSeconds_ = (info.durationMs + 999u) / 1000u;
         trackDurationMsExact_ = info.durationMs;
@@ -703,9 +740,36 @@ void DlnaSink::RefreshTrackDurationFromSmtc(const std::wstring& previousTitle,
                                  static_cast<DWORD>(std::size(fallback)), IniPath().c_str());
         streamSeconds_ = static_cast<std::uint32_t>(std::clamp(_wtoi(fallback), 30, 7200));
     }
+    awaitingDuration_ = followDuration && !trackDurationMsExact_;
+    nextMetadataPoll_ = 0;
     DlnaLog(L"SMTC metadata bound valid=" + std::to_wstring(fresh ? 1 : 0) +
             L" artworkBytes=" + std::to_wstring(trackMetadata_.artwork.size()) +
-            L" durationMs=" + std::to_wstring(trackDurationMsExact_));
+            L" durationMs=" + std::to_wstring(trackDurationMsExact_) +
+            L" waitMs=" + std::to_wstring(GetTickCount64() - waitBegin));
+}
+
+void DlnaSink::TryLateDuration() noexcept {
+    const auto now = GetTickCount64();
+    if (!awaitingDuration_ || now < nextMetadataPoll_) return;
+    nextMetadataPoll_ = now + 100;
+    auto& monitor = TrackMonitor::Instance();
+    monitor.EnsureStarted();
+    auto info = monitor.Snapshot(0);
+    if (!info.valid || now > info.stampTick + 1500 || !info.durationMs ||
+        info.durationMs > 4ull * 3600 * 1000 || metadata::SameTrack(info, previousMetadata_)) return;
+    // A title published without a length may subsequently acquire one. Never
+    // attach a different song's duration to an already identified file.
+    if (!trackMetadata_.title.empty() && trackMetadata_.title != info.title) return;
+    const auto frames = DlnaRemainingFrames(info.durationMs, streamStartPositionMs_, format_.sampleRate);
+    if (!frames || frames <= sessionFramesProduced_ || (trackFramesExact_ && frames > trackFramesExact_))
+        return; // HTTP length is immutable. Never truncate or retroactively split sent PCM.
+    trackDurationMsExact_ = info.durationMs;
+    trackFramesExact_ = frames;
+    lastTrackTitle_ = info.title;
+    trackMetadata_ = std::move(info);
+    awaitingDuration_ = false;
+    DlnaLog(L"SMTC late durationMs=" + std::to_wstring(trackDurationMsExact_) +
+            L" produced=" + std::to_wstring(sessionFramesProduced_) + L" exact=" + std::to_wstring(frames));
 }
 
 bool DlnaSink::AdvanceToNextTrack() noexcept {
@@ -753,10 +817,24 @@ bool DlnaSink::AdvanceToNextTrack() noexcept {
     // session's open connections. Blocking the producer would only build up
     // the capture queue for nothing.
     if (producerStop_.load(std::memory_order_acquire)) return false;
-    prevTrackDurationMs_ = trackDurationMsExact_ ? trackDurationMsExact_ :
-        (format_.sampleRate ? static_cast<std::uint32_t>(sessionFramesProduced_ * 1000ull / format_.sampleRate) : 0u);
+    prevTrackDurationMs_ = trackDurationMsExact_
+        ? DlnaRemainingDurationMs(trackDurationMsExact_, streamStartPositionMs_)
+        : (format_.sampleRate ? static_cast<std::uint32_t>(sessionFramesProduced_ * 1000ull / format_.sampleRate) : 0u);
+    // A late duration can fix the PCM cut point, but a file already announced
+    // as 600 seconds cannot change its HTTP length. It may never auto-advance.
+    shortPredecessor_.reset();
+    if (DlnaStreamShapeIsFile(shape_) && target_.openHome && lastOpenHomeId_ &&
+        !target_.openHomeTime.empty() && session_ &&
+        session_->TotalBytes() > session_->BytesWritten() + session_->HeaderBytes()) {
+        shortPredecessor_ = session_;
+        shortPredecessorId_ = lastOpenHomeId_;
+        nextTailCheck_ = GetTickCount64() + 250;
+    }
     const auto previousTitle = lastTrackTitle_;
-    RefreshTrackDurationFromSmtc(previousTitle, shape_ == DlnaStreamShape::FlacLive);
+    streamStartPositionMs_ = 0;
+    seekRestart_ = false;
+    if (!params_.streamSeconds)
+        RefreshTrackDurationFromSmtc(previousTitle, shape_ == DlnaStreamShape::FlacLive);
     if (producerStop_.load(std::memory_order_acquire)) return false;
     if (!SetupStream()) {
         DlnaLog(L"auto-advance: stream setup failed");
@@ -764,6 +842,60 @@ bool DlnaSink::AdvanceToNextTrack() noexcept {
     }
     DlnaLog(L"auto-advance: next track session url=" + streamUrl_);
     return AppendNextTrackToDevice();
+}
+
+void DlnaSink::CheckShortPredecessor() noexcept {
+    // Never seek on a timer alone. Require contiguous delivery, the phone's
+    // playout clock at the real end, and the original playlist item still active.
+    const auto now = GetTickCount64();
+    if (!shortPredecessor_ || now < nextTailCheck_ || !shortPredecessor_->AllPayloadSent()) return;
+    const auto nextId = lastOpenHomeId_.load(std::memory_order_acquire);
+    if (!nextId || nextId == shortPredecessorId_) {
+        shortPredecessor_.reset();
+        return;
+    }
+    nextTailCheck_ = now + 1000;
+    std::uint32_t position{}, duration{}, id{};
+    std::wstring error, state;
+    if (!control_.OpenHomePlaylistId(target_, id, error)) return;
+    if (id != shortPredecessorId_) {
+        shortPredecessor_.reset();
+        return;
+    }
+    if (!control_.OpenHomeTime(target_, position, duration, error)) return;
+    const auto played = static_cast<std::uint64_t>(position) * 1000;
+    if (played < prevTrackDurationMs_) {
+        nextTailCheck_ = now + std::min<std::uint64_t>(prevTrackDurationMs_ - played + 250, 4000);
+        return;
+    }
+    if (!control_.OpenHomePlaylistTransportState(target_, state, error) ||
+        _wcsicmp(state.c_str(), L"Playing") != 0 ||
+        !control_.OpenHomePlaylistId(target_, id, error) || id != shortPredecessorId_ ||
+        producerStop_.load(std::memory_order_acquire) || producerPaused_.load(std::memory_order_acquire)) return;
+    if (control_.OpenHomeSeekId(target_, nextId, error)) {
+        DlnaLog(L"late duration tail played, advanced id=" + std::to_wstring(nextId) +
+                L" deviceSeconds=" + std::to_wstring(position));
+        shortPredecessor_.reset();
+        pendingPlayDeadlineTick_ = GetTickCount64() + 1200;
+    }
+}
+
+static bool OpenHomeBusy(const std::wstring& reason) noexcept {
+    return reason.find(L"Failed to acquire lock") != std::wstring::npos ||
+           reason.find(L"error=12002") != std::wstring::npos;
+}
+
+template<typename Operation>
+static bool RetryOpenHomeLock(Operation operation, std::wstring& reason, const wchar_t* name) noexcept {
+    // A timeout can mean a committed Insert or Play with a lost reply.
+    // Only an explicit lock rejection guarantees that replay is safe.
+    for (unsigned attempt = 0; ; ++attempt) {
+        reason.clear();
+        if (operation(reason)) return true;
+        if (attempt == 2 || reason.find(L"Failed to acquire lock") == std::wstring::npos) return false;
+        DlnaLog(std::wstring(L"openhome lock retry ") + name + L" attempt=" + std::to_wstring(attempt + 1));
+        Sleep(150u * (attempt + 1));
+    }
 }
 
 bool DlnaSink::AppendNextTrackToDevice() noexcept {
@@ -783,12 +915,14 @@ bool DlnaSink::AppendNextTrackToDevice() noexcept {
         const auto didl = BuildStreamDidl();
         std::wstring error;
         std::uint32_t newId = 0;
-        if (control_.OpenHomeInsert(target_, lastOpenHomeId_, streamUrl_, didl,
-                                    newId, error)) {
+        if (RetryOpenHomeLock([&](std::wstring& reason) {
+                return control_.OpenHomeInsert(target_, lastOpenHomeId_, streamUrl_, didl, newId, reason);
+            }, error, L"successor Insert")) {
             DlnaLog(L"auto-advance queued afterId=" + std::to_wstring(lastOpenHomeId_) +
                     L" newId=" + std::to_wstring(newId) + L" url=" + streamUrl_);
             openHomeHistoryIds_.push_back(lastOpenHomeId_);
             lastOpenHomeId_ = newId;
+            queuedFile_ = DlnaStreamShapeIsFile(shape_);
 
             // Clean up older items so the device playlist does not accumulate unbounded entries.
             while (openHomeHistoryIds_.size() > 2) {
@@ -821,14 +955,21 @@ bool DlnaSink::AppendNextTrackToDevice() noexcept {
             // Watchdog: if the renderer does not start pulling the queued
             // track within this window (no auto-continuation), escalate to an
             // explicit Play. Checked from the producer loop, never blocking.
-            // Sized to the expected playback duration of the current track + grace period.
-            const auto leadMs = std::max<std::uint64_t>(prevTrackDurationMs_, 25000ULL) + 15000ULL;
-            pendingPlayDeadlineTick_ = GetTickCount64() + leadMs;
+            // We are already at the previous track's end. Poll only if the
+            // renderer hasn't requested this item. A playing tail wins.
+            pendingPlayDeadlineTick_ = GetTickCount64() + 1200;
             return true;
         }
         controlFailures_.fetch_add(1, std::memory_order_relaxed);
-        DlnaLog(L"auto-advance queue failed, forcing full send device=" +
+        DlnaLog(L"auto-advance queue failed device=" +
                 target_.friendlyName + L" reason=" + error);
+        if (DlnaStreamShapeIsFile(shape_)) {
+            // An Insert failure says nothing about the old item's playout.
+            // The watchdog may replace it only after a confirmed Stop.
+            lastOpenHomeId_ = 0;
+            pendingPlayDeadlineTick_ = GetTickCount64() + 500;
+            return true;
+        }
     }
     // Plain AVTransport renderers: if SetNextAVTransportURI is supported,
     // queue the new URL ahead of time so the renderer seamlessly rolls over
@@ -875,6 +1016,7 @@ bool DlnaSink::WaitForFirstGet(std::uint32_t timeoutMs) noexcept {
 HRESULT DlnaSink::Open(const AudioSinkOpenParams& params) noexcept {
     Close();
     naturalEosDelayCancel_.store(false, std::memory_order_release);
+    seekRestart_ = params.seekRestart;
     resyncDelayMs_ = static_cast<std::uint32_t>(GetPrivateProfileIntW(
         L"dlna", L"resync_delay_ms", 200, IniPath().c_str()));
     if (!IsValidFormat(params.format)) return E_INVALIDARG;
@@ -905,11 +1047,7 @@ HRESULT DlnaSink::Open(const AudioSinkOpenParams& params) noexcept {
     // guess is either too short (truncates the song) or too long (progress bar
     // never reaches the end). SMTC knows the real value; the watcher process
     // caches it and this read never blocks the audio path.
-    RefreshTrackDurationFromSmtc(std::wstring());
-    // An explicit value (self test) overrides both the ini guess and SMTC.
-    if (params.streamSeconds != 0) {
-        streamSeconds_ = params.streamSeconds;
-    }
+    if (!params.streamSeconds) TrackMonitor::Instance().EnsureStarted();
     if (!params.dlna.avTransportControl.empty() || !params.dlna.openHomePlaylist.empty() ||
         !params.dlna.location.empty()) {
         params_ = params;
@@ -954,7 +1092,7 @@ HRESULT DlnaSink::Open(const AudioSinkOpenParams& params) noexcept {
     // and log every failure: an unlogged Open failure presents to the user as
     // "no sound at all" with nothing in the DLNA log to explain it.
     bool described = false;
-    for (int attempt = 0; attempt < 4 && !described; ++attempt) {
+    for (int attempt = 0; attempt < 2 && !described; ++attempt) {
         if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(400));
         described = control_.LoadDescription(target_, error);
         if (!described) {
@@ -1003,6 +1141,21 @@ HRESULT DlnaSink::Open(const AudioSinkOpenParams& params) noexcept {
         sinkProtocolInfo.clear();
     }
     sinkProtocolInfoText_ = sinkProtocolInfo;
+    // Run discovery while the helper starts. Explicit synthetic streams
+    // have no system media session and never need to wait for one.
+    if (params.streamSeconds) streamSeconds_ = params.streamSeconds;
+    else RefreshTrackDurationFromSmtc(std::wstring());
+    streamStartPositionMs_ = 0;
+    if (seekRestart_) {
+        const auto fullMs = trackDurationMsExact_ ? trackDurationMsExact_ : streamSeconds_ * 1000u;
+        const auto position = params.streamSeconds ? DlnaPlaybackPosition{} : CurrentDlnaPlaybackPosition();
+        const auto offset = position.valid && position.stampTick >= params.seekCommitTick
+            ? position.positionMs : params.initialPositionMs;
+        // An end-of-item or stale timestamp cannot describe the pending PCM.
+        if (offset < fullMs) streamStartPositionMs_ = offset;
+        DlnaLog(L"seek restart absolutePositionMs=" + std::to_wstring(streamStartPositionMs_) +
+                L" durationMs=" + std::to_wstring(fullMs));
+    }
     if (!BuildFormatCandidates(sinkProtocolInfo)) {
         DlnaLog(L"open failed: no supported format device=" + target_.friendlyName +
                 L" sourceRate=" + std::to_wstring(params_.format.sampleRate) +
@@ -1080,32 +1233,54 @@ bool DlnaSink::SendStreamToDevice() noexcept {
         // string" and the device never issues a GET.
         if (!target_.openHomeTransport.empty()) {
             std::wstring stopError;
-            if (!control_.OpenHomeStop(target_, stopError)) {
-                DlnaLog(L"openhome Transport.Stop failed (ignored) device=" +
+            if (!RetryOpenHomeLock([&](std::wstring& reason) {
+                    return control_.OpenHomeStop(target_, reason);
+                }, stopError, L"Transport.Stop")) {
+                DlnaLog(L"openhome Transport.Stop failed device=" +
                         target_.friendlyName + L" reason=" + stopError);
+                if (OpenHomeBusy(stopError)) {
+                    controlFailures_.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
             }
         }
-        if (!control_.OpenHomeDeleteAll(target_, error)) {
-            // Non-fatal: some renderers reject DeleteAll while idle. Insert with
-            // AfterId=0 still prepends the new track.
-            DlnaLog(L"openhome DeleteAll failed (ignored) device=" +
+        if (!RetryOpenHomeLock([&](std::wstring& reason) {
+                return control_.OpenHomeDeleteAll(target_, reason);
+            }, error, L"DeleteAll") && !error.starts_with(L"UPnP error 401:")) {
+            DlnaLog(L"openhome DeleteAll failed, aborting playlist reset device=" +
                     target_.friendlyName + L" reason=" + error);
-            error.clear();
+            controlFailures_.fetch_add(1, std::memory_order_relaxed);
+            return false;
         }
         std::uint32_t newId = 0;
-        if (control_.OpenHomeInsert(target_, 0, streamUrl_, didl, newId, error)) {
+        if (RetryOpenHomeLock([&](std::wstring& reason) {
+                return control_.OpenHomeInsert(target_, 0, streamUrl_, didl, newId, reason);
+            }, error, L"Insert")) {
             DlnaLog(L"openhome Insert ok device=" + target_.friendlyName +
                     L" id=" + std::to_wstring(newId) +
                     L" metadataBytes=" + std::to_wstring(didl.size()));
             lastOpenHomeId_ = newId;
             error.clear();
-            if (control_.OpenHomePlaylistPlay(target_, error)) {
+            const auto playBegin = GetTickCount64();
+            if (RetryOpenHomeLock([&](std::wstring& reason) {
+                    return control_.OpenHomePlaylistPlay(target_, reason);
+                }, error, L"Playlist.Play")) {
                 DlnaLog(L"openhome DeleteAll+Insert+Playlist.Play sent device=" +
-                        target_.friendlyName);
+                        target_.friendlyName + L" playReplyMs=" +
+                        std::to_wstring(GetTickCount64() - playBegin));
                 return true;
             }
             DlnaLog(L"openhome Playlist.Play failed device=" + target_.friendlyName +
                     L" reason=" + error);
+            if (OpenHomeBusy(error)) {
+                std::wstring state, queryError;
+                std::uint32_t current{};
+                if (session_->BytesServed() && control_.OpenHomePlaylistId(target_, current, queryError) &&
+                    current == newId && control_.OpenHomePlaylistTransportState(target_, state, queryError) &&
+                    _wcsicmp(state.c_str(), L"Playing") == 0) return true;
+                controlFailures_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
             if (!target_.openHomeTransport.empty()) {
                 std::wstring transportError;
                 if (control_.OpenHomePlay(target_, transportError)) {
@@ -1122,8 +1297,11 @@ bool DlnaSink::SendStreamToDevice() noexcept {
         // Legacy OpenHome (v0 draft) has no Insert; hifi-relay drives those
         // devices with Playlist.Write(Id, Uris, Titles) + Playlist.Play(Id).
         // This is a compatibility fallback only - do not use it when Insert works.
-        DlnaLog(L"openhome Insert failed, trying legacy Write device=" +
-                target_.friendlyName + L" reason=" + error);
+        DlnaLog(L"openhome Insert failed device=" + target_.friendlyName + L" reason=" + error);
+        if (!error.starts_with(L"UPnP error 401:")) {
+            controlFailures_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         // The legacy path has no playlist ids to queue behind; auto-advance
         // will take the full-send fallback for this device.
         lastOpenHomeId_ = 0;
@@ -1217,18 +1395,18 @@ HRESULT DlnaSink::Start(IIntegerPcmSource& source) noexcept {
             producerExited_ = false;
         }
         producer_ = std::thread(&DlnaSink::ProducerMain, this);
-        // Prefill gate: wait until the producer has buffered the configured
-        // amount before telling the device to play. Starting with an empty
-        // buffer makes renderers with small internal FIFO (e.g. VEGA G2.2)
-        // underrun on the very first HTTP chunk.
+        // Match the capture gate. A short file prefill lets the renderer
+        // probe while the rest of the configured reserve is still arriving.
+        const auto prefillMs = DlnaStreamShapeIsFile(shape_) ? DlnaStartupMs(bufferMs_) : bufferMs_;
         const auto targetBytes = static_cast<std::size_t>(
             static_cast<std::uint64_t>(format_.sampleRate) *
             static_cast<std::uint64_t>(format_.channels) *
-            (format_.containerBits / 8u) * bufferMs_ / 1000u);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            (format_.containerBits / 8u) * prefillMs / 1000u);
+        const auto prefillBegin = GetTickCount64();
+        const auto deadline = prefillBegin + (prefillMs <= 200u ? 500u : 3000u);
         while (session_ && session_->BufferedBytes() <
                    std::min<std::size_t>(targetBytes, session_->CapacityBytes() / 2u) &&
-               std::chrono::steady_clock::now() < deadline) {
+               !session_->EndOfStream() && GetTickCount64() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         const std::uint32_t prevRate = s_lastDlnaSampleRate.exchange(format_.sampleRate);
@@ -1239,11 +1417,22 @@ HRESULT DlnaSink::Start(IIntegerPcmSource& source) noexcept {
                     std::to_wstring(resyncDelayMs_));
             std::this_thread::sleep_for(std::chrono::milliseconds(resyncDelayMs_));
         }
-        DlnaLog(L"start attempt=" + std::to_wstring(attempt) + L" rate=" +
+        const auto sendBegin = GetTickCount64();
+        DlnaLog(L"start attempt=" + std::to_wstring(attempt) +
+                L" prefillTargetMs=" + std::to_wstring(prefillMs) +
+                L" beforeSendMs=" + std::to_wstring(sendBegin - prefillBegin) + L" rate=" +
                 std::to_wstring(format_.sampleRate) + L" bits=" +
                 std::to_wstring(format_.validBits) + L" wav=" + std::to_wstring(wav_));
-        if (SendStreamToDevice() && WaitForFirstGet(4000)) {
-            DlnaLog(L"device started pulling url=" + streamUrl_);
+        const bool queued = !attempt && params_.openHomeAfterId && target_.openHome &&
+            !target_.openHomePlaylist.empty() && DlnaStreamShapeIsFile(shape_);
+        if (queued) lastOpenHomeId_ = params_.openHomeAfterId;
+        preparingPlay_.store(!queued, std::memory_order_release);
+        const bool sent = queued ? AppendNextTrackToDevice() : SendStreamToDevice();
+        preparingPlay_.store(false, std::memory_order_release);
+        if (params_.dlnaStartupClock) params_.dlnaStartupClock->Request(false);
+        if (sent && (queued || WaitForFirstGet(4000))) {
+            DlnaLog(std::wstring(queued ? L"successor queued url=" : L"device started pulling url=") + streamUrl_ +
+                    L" controlAndGetMs=" + std::to_wstring(GetTickCount64() - sendBegin));
             started = true;
             break;
         }
@@ -1253,6 +1442,7 @@ HRESULT DlnaSink::Start(IIntegerPcmSource& source) noexcept {
         producerStop_.store(true, std::memory_order_release);
         if (session_) session_->Abort();
         JoinProducer();
+        if (!sent && target_.openHome) break;
         std::wstring stopError;
         if (!target_.avTransportControl.empty()) {
             (void)control_.Stop(target_, stopError);
@@ -1266,10 +1456,41 @@ HRESULT DlnaSink::Start(IIntegerPcmSource& source) noexcept {
         RecordError(ammod::audio::kDlnaControlFailed);
         return ammod::audio::kDlnaControlFailed;
     }
+    // A short item can already be sealed before a slow Play response.
     startedOnce_.store(true, std::memory_order_release);
-    endOfStreamSubmitted_.store(false, std::memory_order_release);
     state_.store(AudioSinkState::Running, std::memory_order_release);
     return S_OK;
+}
+
+void DlnaSink::UpdateAndroidClock() noexcept {
+    auto* clock = params_.dlnaStartupClock;
+    if (!clock || !session_ || recoveryDone_ || producerPaused_.load(std::memory_order_acquire)) return;
+    if (preparingPlay_.load(std::memory_order_acquire)) session_->CheckAndroidPreroll();
+    if ((preparingPlay_.load(std::memory_order_acquire) || queuedFile_) &&
+        session_->NeedsStartupPcm() && !clock->queueHigh.load(std::memory_order_acquire)) {
+        clock->Request(true);
+        return;
+    }
+    // A phone that waited for five seconds of media can now consume its
+    // reserve at the normal DAC rate. Slow only the source callback schedule,
+    // never the encoded samples. Bound this to the first 20 s of a real GET.
+    const auto ready = session_->AndroidReadyTick();
+    if (!ready || preparingPlay_.load(std::memory_order_acquire)) return;
+    const auto now = GetTickCount64();
+    const auto elapsed = now > ready ? now - ready : 0;
+    const auto sent = session_->AndroidSentMs();
+    const auto lead = sent > elapsed ? sent - elapsed : 0;
+    if (elapsed >= 20000 || lead <= 2500 || session_->UnsentFrames() > format_.sampleRate / 2) {
+        recoveryDone_ = true;
+        clock->Recover(false);
+        DlnaLog(L"android pacing finished estimatedLeadMs=" + std::to_wstring(lead));
+    } else {
+        if (!recoveryStarted_) {
+            recoveryStarted_ = true;
+            DlnaLog(L"android pacing begin estimatedLeadMs=" + std::to_wstring(lead));
+        }
+        clock->Recover(true);
+    }
 }
 
 void DlnaSink::ProducerMain() noexcept {
@@ -1302,10 +1523,12 @@ void DlnaSink::ProducerMain() noexcept {
             }
         }
         if (producerStop_.load(std::memory_order_acquire)) break;
+        UpdateAndroidClock();
         if (producerPaused_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
+        if (shortPredecessor_) CheckShortPredecessor();
         // Gentle-queue watchdog: a renderer that does not auto-continue into
         // the queued track would sit silent forever. Escalate to an explicit
         // Play when nobody has come to read the queued session in time.
@@ -1317,10 +1540,8 @@ void DlnaSink::ProducerMain() noexcept {
                     std::wstring state;
                     std::wstring err;
                     if (control_.OpenHomePlaylistTransportState(target_, state, err)) {
-                        if (state == L"Playing" || state == L"Buffering") {
-                            isPlaying = true;
-                        }
-                    }
+                        isPlaying = _wcsicmp(state.c_str(), L"Stopped") != 0;
+                    } else isPlaying = true; // no evidence that the previous tail ended
                 } else if (!target_.avTransportControl.empty()) {
                     std::wstring state;
                     std::wstring err;
@@ -1330,23 +1551,28 @@ void DlnaSink::ProducerMain() noexcept {
                         }
                     }
                 }
-                if (isPlaying) {
+                if (isPlaying || session_->ReadersCreated() != 0 ||
+                    producerStop_.load(std::memory_order_acquire)) {
                     // Renderer is still actively playing the previous track!
-                    // Do NOT force play. Extend the watchdog check by 10s.
-                    pendingPlayDeadlineTick_ = GetTickCount64() + 10000;
+                    // Leave playback alone and recheck in one second.
+                    pendingPlayDeadlineTick_ = GetTickCount64() + 1000;
                 } else {
                     pendingPlayDeadlineTick_ = 0;
                     DlnaLog(L"auto-advance: renderer did not pull the queued track, "
                             L"forcing play");
                     std::wstring error;
                     bool forced = false;
-                    if (lastOpenHomeId_ != 0) {
+                    if (!target_.openHome) {
+                        forced = control_.Play(target_, error);
+                    } else if (lastOpenHomeId_ == 0) {
+                        forced = SendStreamToDevice();
+                    } else {
                         forced = control_.OpenHomePlaylistPlayId(target_, lastOpenHomeId_,
                                                                  error);
-                    }
-                    if (!forced) {
-                        error.clear();
-                        forced = control_.OpenHomePlaylistPlay(target_, error);
+                        if (!forced) {
+                            error.clear();
+                            forced = control_.OpenHomePlaylistPlay(target_, error);
+                        }
                     }
                     if (!forced) {
                         controlFailures_.fetch_add(1, std::memory_order_relaxed);
@@ -1394,20 +1620,7 @@ void DlnaSink::ProducerMain() noexcept {
             continue;
         }
         waitingForSource_.store(false, std::memory_order_release);
-        if (trackDurationMsExact_ == 0) {
-            auto& monitor = TrackMonitor::Instance();
-            auto liveInfo = monitor.Snapshot(0);
-            if (liveInfo.valid && !lastTrackTitle_.empty() && liveInfo.title != lastTrackTitle_ &&
-                liveInfo.durationMs >= 10000 && liveInfo.durationMs <= 4ull * 3600ull * 1000ull) {
-                trackDurationMsExact_ = liveInfo.durationMs;
-                lastTrackTitle_ = liveInfo.title;
-                const auto boundaryMs = static_cast<std::uint64_t>(liveInfo.durationMs);
-                trackFramesExact_ = boundaryMs * format_.sampleRate / 1000ull;
-                DlnaLog(L"SMTC duration acquired dynamically mid-stream: " +
-                        std::to_wstring(liveInfo.durationMs) + L"ms title=" + liveInfo.title +
-                        L" updated trackFramesExact=" + std::to_wstring(trackFramesExact_));
-            }
-        }
+        if (awaitingDuration_ && startedOnce_.load(std::memory_order_acquire)) TryLateDuration();
         // Append the chunk, rolling over to the next track's session when the
         // declared entity is exhausted. A chunk can straddle the boundary:
         // frames past it already belong to the next track (Apple Music feeds
@@ -1420,6 +1633,15 @@ void DlnaSink::ProducerMain() noexcept {
                 (trackFramesExact_ != 0 && sessionFramesProduced_ >= trackFramesExact_) ||
                 (trackFramesExact_ == 0 && externalTrackBoundaryPending_.load(std::memory_order_acquire));
             if (trackBoundaryReached) {
+                // A very short seek suffix can finish while the original Play
+                // is still in flight. Seal it before waiting for playlist ownership.
+                if (!startedOnce_.load(std::memory_order_acquire) && DlnaStreamShapeIsFile(shape_)) {
+                    FlushEncoderTail();
+                    session_->Append(nullptr, 0, true);
+                    while (!startedOnce_.load(std::memory_order_acquire) &&
+                           !producerStop_.load(std::memory_order_acquire)) Sleep(5);
+                    if (producerStop_.load(std::memory_order_acquire)) break;
+                }
                 externalTrackBoundaryPending_.store(false, std::memory_order_release);
                 if (!AdvanceToNextTrack()) {
                     RecordError(ammod::audio::kDlnaStreamFailed);
@@ -1548,6 +1770,24 @@ void DlnaSink::SubmitNaturalEndOfStreamDelayed() noexcept {
         endOfStreamSubmitted_.store(true, std::memory_order_release);
         endOfStreamTick_.store(GetTickCount64(), std::memory_order_release);
     }
+    if (!live && target_.openHome && lastOpenHomeId_ && session_->TotalBytes() >
+            session_->BytesWritten() + session_->HeaderBytes()) {
+        // A fallback declaration can outlive the real file. An empty sender
+        // ring proves nothing about the phone's playout position. Use its
+        // OpenHome clock when available before permitting destructive restart.
+        const auto realMs = sessionFramesProduced_ * 1000ull / format_.sampleRate;
+        std::uint64_t tailMs = 6500;
+        std::uint32_t position{}, duration{};
+        std::wstring error;
+        if (!target_.openHomeTime.empty() && control_.OpenHomeTime(target_, position, duration, error)) {
+            const auto played = static_cast<std::uint64_t>(position) * 1000u;
+            if (played <= realMs) tailMs = std::min<std::uint64_t>(realMs - played + 250, 15000);
+        }
+        DlnaLog(L"short file, waiting for renderer tail ms=" + std::to_wstring(tailMs) +
+                L" realMs=" + std::to_wstring(realMs) + L" deviceSeconds=" + std::to_wstring(position));
+        incompleteTailUntil_.store(GetTickCount64() + tailMs, std::memory_order_release);
+        return;
+    }
     // All encoded audio, including the final partial FLAC block, has already
     // been appended before this wait. Keeping the HTTP session open lets the
     // renderer consume more of its internal tail buffer before it sees EOS. No
@@ -1572,6 +1812,7 @@ void DlnaSink::SubmitNaturalEndOfStreamDelayed() noexcept {
     const auto deadline = beginTick + kDiagnosticDelayMs;
     std::uint64_t emptySinceTick = 0;
     while (!successorPending && GetTickCount64() < deadline) {
+        if (!live && session_->Delivered()) break;
         if (producerStop_.load(std::memory_order_acquire)) {
             DlnaLog(L"natural EOS hold cancelled by manual stop");
             naturalEosHold_.store(false, std::memory_order_release);
@@ -1642,6 +1883,10 @@ void DlnaSink::Pause() noexcept {
 }
 
 void DlnaSink::Stop() noexcept {
+    // Disable calls Stop, Close and then the destructor. Only the owner of
+    // the producer may stop this track. Later calls could stop its successor
+    // or repeat a network timeout against an offline phone.
+    if (!producer_.joinable()) return;
     producerPaused_.store(false, std::memory_order_release);
     // A natural end may still be inside its hold. Cancelling that hold on a
     // runtime retirement is what cut the tail of every track: the retirement
@@ -1679,26 +1924,28 @@ void DlnaSink::Stop() noexcept {
         }
     }
     producerStop_.store(true, std::memory_order_release);
-    const bool naturalEos = !cancelledBySuccessor &&
+    const bool naturalEos = CompletedOpenHomeId() != 0 || (!cancelledBySuccessor &&
                             (endOfStreamSubmitted_.load(std::memory_order_acquire) ||
-                             naturalEndInProgress);
+                             naturalEndInProgress));
     // Wake a producer blocked in Append WITHOUT aborting the session first:
     // live connections must see the next playlist item rather than an RST.
     // If the producer still does not exit within a second, abort the session
     // (producer only honours aborted_ / appendCancelled_) and join again.
-    if (session_) {
+    const auto stoppingSession = publishedSession_.load(std::memory_order_acquire);
+    if (stoppingSession) {
         if (shape_ != DlnaStreamShape::FlacLive) {
             // Never reset a connection that has already delivered its whole
             // entity: the renderer may still be collecting the tail, and an
             // Abort turns those reads into an empty 206 it gives up on - the
             // audible "cut just before the end".
-            if (!naturalEos) session_->Abort();
+            if (!naturalEos) stoppingSession->Abort();
         } else {
-            session_->RequestAppendCancel();
+            stoppingSession->RequestAppendCancel();
         }
     }
     if (!JoinProducer(1000)) {
-        if (session_ && !naturalEos) session_->Abort();
+        if (auto current = publishedSession_.load(std::memory_order_acquire); current && !naturalEos)
+            current->Abort();
         JoinProducer();
     }
     std::wstring error;
@@ -1744,20 +1991,53 @@ void DlnaSink::Close() noexcept {
     startedOnce_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
     endOfStreamTick_.store(0, std::memory_order_release);
+    incompleteTailUntil_.store(0, std::memory_order_release);
     lastOpenHomeId_ = 0;
     pendingPlayDeadlineTick_ = 0;
     trackDurationMsExact_ = 0;
     lastTrackTitle_.clear();
     trackMetadata_ = {};
+    previousMetadata_ = {};
+    awaitingDuration_ = false;
+    shortPredecessor_.reset();
     artworkUrl_.clear();
     if (shape_ != DlnaStreamShape::FlacLive) liveAlias_.clear();
     source_ = nullptr;
     state_.store(AudioSinkState::Closed, std::memory_order_release);
 }
 
+std::size_t DlnaSink::BufferedFrames() const noexcept {
+    const auto current = publishedSession_.load(std::memory_order_acquire);
+    if (!current || !current->Format().sampleRate) return 0;
+    // The coordinator and software clock count source frames, even after SRC.
+    return static_cast<std::size_t>(current->UnsentFrames() * params_.format.sampleRate /
+                                    current->Format().sampleRate);
+}
+
+std::uint32_t DlnaSink::CompletedOpenHomeId() const noexcept {
+    const auto current = publishedSession_.load(std::memory_order_acquire);
+    if (!current || !current->EndOfStream() || !current->Delivered() || current->Aborted() ||
+        !DlnaStreamShapeIsFile(current->Shape())) return 0;
+    return lastOpenHomeId_.load(std::memory_order_acquire);
+}
+
 bool DlnaSink::EndOfStreamComplete() const noexcept {
-    if (!session_) return true;
-    if (session_->Finished()) return true;
+    const auto current = publishedSession_.load(std::memory_order_acquire);
+    if (!current) return true;
+    // A fully delivered track can still be waiting for the next title on
+    // this same graph. Only a true source EOS may let the runtime retire it.
+    if (!EndOfStreamSubmitted()) return false;
+    if (DlnaStreamShapeIsFile(current->Shape())) {
+        // A probe can retain the ring after the playback GET completed. A
+        // reader can also empty it before the last send() has succeeded.
+        if (current->EndOfStream() && current->Delivered()) return true;
+        if (current->EndOfStream() && !current->AllPayloadSent()) return false;
+        if (current->EndOfStream() && target_.openHome && lastOpenHomeId_ &&
+            current->TotalBytes() > current->BytesWritten() + current->HeaderBytes()) {
+            const auto until = incompleteTailUntil_.load(std::memory_order_acquire);
+            return until && GetTickCount64() >= until;
+        }
+    } else if (current->Finished()) return true;
     // The renderer may have stopped reading (it answered a stale resume Range
     // with a 416 and gave up), so a drained ring is not a precondition for
     // "this stream is over". After two seconds the runtime must be allowed to
@@ -1774,16 +2054,10 @@ AudioSinkStats DlnaSink::Stats() const noexcept {
     stats.underruns = underruns_.load(std::memory_order_acquire);
     stats.controlFailures = controlFailures_.load(std::memory_order_acquire);
     stats.lastError = lastError_.load(std::memory_order_acquire);
-    if (session_) {
-        stats.bytesServed = session_->BytesServed();
-        const auto bytesPerFrame = session_->BytesPerFrame();
-        stats.bufferedFrames = bytesPerFrame
-            ? session_->BufferedBytes() / bytesPerFrame : 0;
-    }
-    // Live switches retire the previous session; its bytes still count.
-    for (const auto& entry : retiredSessions_) {
-        if (entry.first) stats.bytesServed += entry.first->BytesServed();
-    }
+    // Sample the server's synchronized registry, including draining URLs.
+    // The producer can be rotating its private retiredSessions_ concurrently.
+    stats.bytesServed = server_.BytesServed();
+    stats.bufferedFrames = BufferedFrames();
     return stats;
 }
 

@@ -8,6 +8,10 @@
 !/mod/tests/WasapiDrainProbe.cpp
 !/mod/tests/README.md
 !/mod/tests/DlnaSelfTest.cpp
+!/mod/tests/GraphSelfTest.cpp
+!/mod/tests/dlna_android_test.py
+!/mod/tests/dlna_buffer_test.py
+!/mod/tests/core_media_profile_test.py
 /mod/src/Controller.cpp
 /mod/src/PcmProbeDll.cpp
 /mod/src/audio_v2/FinalPcmDump.cpp

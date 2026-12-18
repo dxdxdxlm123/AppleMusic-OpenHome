@@ -206,6 +206,8 @@ HRESULT RemoteSink::Open(const AudioSinkOpenParams& params) noexcept {
     open.alignmentRetries = params.alignmentRetries;
     open.streamBufferMs = params.streamBufferMs;
     open.streamSeconds = params.streamSeconds;
+    open.initialPositionMs = params.initialPositionMs;
+    open.seekCommitTick = params.seekCommitTick;
     // v5: the host stamps EOS completion with this generation. A monotonic
     // value per Open() is what lets the hook reject a late stamp from the
     // previous track (the host used to hardcode 0, which made every track

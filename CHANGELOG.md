@@ -6,6 +6,11 @@ upstream [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclus
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.18] - 2026-12-18
+
+### Fixed
+- 修复 OpenHome 部分问题
+
 ## [0.3.17] - 2026-11-23
 
 ### Fixed & Improved (DLNA / OpenHome Network Stability & RAAT Pacing Refinements)
